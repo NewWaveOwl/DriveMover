@@ -1,0 +1,271 @@
+using System.IO.Enumeration;
+using System.Text.Json;
+using DriveMover.Application;
+using DriveMover.Domain;
+
+namespace DriveMover.Engines.Rclone;
+
+public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections connections, ICloudPublisher publisher) : ITransferEngine
+{
+    public EnginePreference Kind => EnginePreference.Rclone;
+    public bool SupportsZeroLocalFileCopies => true;
+
+    private sealed record Entry(string Path, long Size, DateTime ModTime, bool IsDir,
+        Dictionary<string, string>? Hashes, string? MimeType);
+    private sealed class DuplicateRemotePathException(string path) : IOException("Remote contains duplicate paths. Resolve duplicate names before migration.")
+    {
+        public string RemotePath { get; } = path;
+    }
+
+    private static bool Under(string path, string root) => path == root || path.StartsWith(root + "/", StringComparison.Ordinal);
+
+    private static string? CommonHash(IReadOnlyDictionary<string, string>? first, IReadOnlyDictionary<string, string>? second)
+    {
+        if (first is null || second is null) return null;
+        foreach (var algorithm in new[] { "sha256", "sha1", "md5" })
+        {
+            if (!first.TryGetValue(algorithm, out var a) || !second.TryGetValue(algorithm, out var b) ||
+                string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) continue;
+            return a.Equals(b, StringComparison.OrdinalIgnoreCase) ? $"{algorithm}:{a}" : "";
+        }
+        return null;
+    }
+
+    private static async Task<Dictionary<string, Entry>> ListAsync(IRcloneRunner reader, RemoteLocation root, bool allowMissing, CancellationToken token)
+    {
+        var response = await RetryAsync(reader, ["lsjson", root.Argument, "--recursive", "--hash"], token);
+        if (allowMissing && response.Failure == RcloneFailure.Missing) return new(StringComparer.Ordinal);
+        response.RequireSuccess();
+        var entries = JsonSerializer.Deserialize<Entry[]>(response.Output) ?? throw new IOException("Invalid remote listing.");
+        var result = new Dictionary<string, Entry>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            if (!RemoteLocation.ValidRelative(entry.Path)) throw new IOException("Remote contains a path that cannot be safely transferred.");
+            if (!result.TryAdd(entry.Path, entry)) throw new DuplicateRemotePathException(entry.Path);
+        }
+        return result;
+    }
+
+    public async Task<MigrationPlan> PlanAsync(MigrationRequest request, CancellationToken cancellationToken = default)
+    {
+        using var lease = connections.AcquireLease();
+        return await CreatePlanAsync(request, cancellationToken);
+    }
+
+    private async Task<MigrationPlan> CreatePlanAsync(MigrationRequest request, CancellationToken cancellationToken,
+        string? expectedSourceBinding = null, string? expectedDestinationBinding = null)
+    {
+        var parallel = MigrationRouter.ValidateResources(request);
+        var source = RemoteLocation.Parse(request.SourcePath);
+        var destination = RemoteLocation.Parse(request.DestinationPath);
+        if (request.Action != MigrationAction.Copy || request.ConflictPolicy != ConflictPolicy.VerifyOrFail)
+            throw new NotSupportedException("Direct cloud migration supports copy with VerifyOrFail conflict protection.");
+        var from = await connections.RequireAsync(source.Name, cancellationToken);
+        var to = await connections.RequireAsync(destination.Name, cancellationToken);
+        if (from.Provider == to.Provider)
+            throw new NotSupportedException("Choose different cloud providers for this direct migration.");
+        if (to.Provider == "drive" && to.Scope == "drive.readonly")
+            throw new IOException("Google Drive destination requires write authorization.");
+        var sourceRead = await publisher.BindReadAsync(from, expectedSourceBinding, cancellationToken);
+        var destinationRead = await publisher.BindReadAsync(to, expectedDestinationBinding, cancellationToken);
+        var sourceReader = runner.WithSnapshot(sourceRead.Snapshot);
+        var destinationReader = runner.WithSnapshot(destinationRead.Snapshot);
+        var sourceEntries = await ListAsync(sourceReader, source, false, cancellationToken);
+        var destinationEntries = await ListAsync(destinationReader, destination, true, cancellationToken);
+        var filter = request.Filter ?? new();
+        if (filter.MinimumBytes < 0 || filter.MaximumBytes < 0 || filter.MinimumBytes > filter.MaximumBytes)
+            throw new ArgumentException("Invalid file-size filter.");
+        var selection = request.SelectedRelativePaths ?? [];
+        if (selection.Any(path => !RemoteLocation.ValidRelative(path) || !sourceEntries.ContainsKey(path)))
+            throw new ArgumentException("A selected remote path is invalid or missing.");
+        var files = new List<PlannedFile>();
+        var directories = new List<string>();
+        var issues = new List<PlanIssue>();
+        var skipped = 0;
+        if (!CloudPublisher.CanPublishPath(destination.Folder))
+            issues.Add(new(destination.ToString(), "Destination path uses provider-specific filename encoding that cannot be published safely."));
+        foreach (var entry in sourceEntries.Values.OrderBy(entry => entry.Path, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var selected = selection.Count == 0 || selection.Any(value => Under(entry.Path, value) || entry.IsDir && Under(value, entry.Path));
+            var excluded = entry.Path.Split('/').Select((_, index) => string.Join('/', entry.Path.Split('/').Take(index + 1)))
+                .Any(path => Matches(filter.Exclude, path));
+            if (!selected || excluded) { skipped++; continue; }
+            destinationEntries.TryGetValue(entry.Path, out var existing);
+            if (entry.IsDir)
+            {
+                if (!CloudPublisher.CanPublishPath(entry.Path))
+                    issues.Add(new(entry.Path, "Provider-specific folder name encoding requires a separate migration."));
+                if (existing is { IsDir: false }) issues.Add(new(entry.Path, "A destination file conflicts with a source folder."));
+                directories.Add(destination.Child(entry.Path).ToString());
+                continue;
+            }
+            if ((!string.IsNullOrWhiteSpace(filter.Include) && !Matches(filter.Include, entry.Path)) ||
+                (!string.IsNullOrWhiteSpace(filter.Extensions) && !Split(filter.Extensions).Any(ext =>
+                    ext.TrimStart('.').Equals(Path.GetExtension(entry.Path).TrimStart('.'), StringComparison.OrdinalIgnoreCase))))
+            { skipped++; continue; }
+            if (entry.Size < 0 || (entry.MimeType?.StartsWith("application/vnd.google-apps.", StringComparison.Ordinal) ?? false))
+            {
+                issues.Add(new(entry.Path, "Provider-native document or unknown size requires a separate export strategy."));
+                continue;
+            }
+            if (entry.Size < filter.MinimumBytes || entry.Size > filter.MaximumBytes)
+            { skipped++; continue; }
+            if (!CloudPublisher.CanPublishPath(entry.Path))
+            {
+                issues.Add(new(entry.Path, "Provider-specific filename encoding requires a separate migration."));
+                continue;
+            }
+            var common = CommonHash(entry.Hashes, existing?.Hashes);
+            var disposition = existing is null ? FileDisposition.Copy :
+                !existing.IsDir && existing.Size == entry.Size && !string.IsNullOrEmpty(common) ? FileDisposition.Identical : FileDisposition.Conflict;
+            if (disposition == FileDisposition.Conflict)
+                issues.Add(new(entry.Path, "Destination exists and could not be established as identical."));
+            files.Add(new(entry.Path, source.Child(entry.Path).ToString(), destination.Child(entry.Path).ToString(),
+                entry.Size, entry.ModTime.ToUniversalTime(), disposition, common, entry.Hashes));
+        }
+
+        long? capacity = null;
+        var quota = await destinationReader.RunAsync(["about", destination.Argument, "--json"], cancellationToken);
+        if (quota.ExitCode == 0)
+        {
+            using var json = JsonDocument.Parse(quota.Output);
+            if (json.RootElement.TryGetProperty("free", out var free) && free.TryGetInt64(out var bytes)) capacity = bytes;
+        }
+        if (capacity < files.Where(file => file.Disposition == FileDisposition.Copy).Sum(file => file.Length))
+            issues.Add(new(destination.ToString(), "Insufficient reported destination cloud capacity."));
+        if (capacity is null) issues.Add(new(destination.ToString(), "Provider capacity is unknown.", false));
+        issues.Add(new(destination.ToString(), "Direct cloud route uses memory buffers. OS paging and provider-side processing are outside DriveMover's control.", false));
+        await RequireAccountBindingAsync(from, sourceRead.AccountBinding, cancellationToken);
+        await RequireAccountBindingAsync(to, destinationRead.AccountBinding, cancellationToken);
+        return new(request with { SourcePath = source.ToString(), DestinationPath = destination.ToString(), Engine = Kind },
+            files, directories, issues, skipped, capacity, parallel, connections.Revision(), destinationRead.AccountBinding, sourceRead.AccountBinding);
+    }
+
+    public async Task<MigrationResult> CopyAsync(MigrationRequest request, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        await ExecutePlanAsync(await PlanAsync(request, cancellationToken), progress, cancellationToken);
+
+    public async Task<MigrationResult> ExecutePlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var lease = connections.AcquireLease();
+        if (!plan.CanStart) throw new IOException("Resolve migration plan conflicts before starting.");
+        if (string.IsNullOrWhiteSpace(plan.SourceAccountBinding) || string.IsNullOrWhiteSpace(plan.DestinationAccountBinding))
+            throw new IOException("The reviewed plan must bind both cloud accounts. Review a new migration plan.");
+        if (plan.ConnectionRevision != connections.Revision()) throw new IOException("Cloud connections changed since review. Review a new migration plan.");
+        var fresh = await CreatePlanAsync(plan.Request, cancellationToken, plan.SourceAccountBinding, plan.DestinationAccountBinding);
+        if (fresh.SourceAccountBinding != plan.SourceAccountBinding || fresh.DestinationAccountBinding != plan.DestinationAccountBinding)
+            throw new IOException("Source or destination account or root changed since review. Review a new migration plan.");
+        if (!fresh.CanStart || !fresh.DestinationDirectories.SequenceEqual(plan.DestinationDirectories) ||
+            fresh.Files.Count != plan.Files.Count ||
+            fresh.Files.Zip(plan.Files).Any(pair => !SameSnapshot(pair.First, pair.Second) ||
+                pair.Second.Disposition == FileDisposition.Identical && pair.First.Disposition != FileDisposition.Identical))
+            throw new IOException("Remote selection or destination changed since review. Review a new migration plan.");
+        var source = RemoteLocation.Parse(fresh.Request.SourcePath);
+        var destination = RemoteLocation.Parse(fresh.Request.DestinationPath);
+        var sourceConnection = await connections.RequireAsync(source.Name, cancellationToken);
+        var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
+        var pending = fresh.Files.Where(file => file.Disposition == FileDisposition.Copy).ToArray();
+        var alreadyVerified = fresh.Files.Where(file => file.Disposition == FileDisposition.Identical).Sum(file => file.Length);
+        long copied = 0;
+        void Report(MigrationPhase phase, long bytes, int verified = 0) =>
+            progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied));
+        Report(MigrationPhase.Copying, alreadyVerified, fresh.IdenticalFiles);
+        // Directories are created without replacing objects, before provider-native create-only publication.
+        await publisher.EnsureDirectoryAsync(targetConnection, destination, plan.DestinationAccountBinding, cancellationToken);
+        foreach (var folder in fresh.DestinationDirectories.OrderBy(path => path.Length))
+            await publisher.EnsureDirectoryAsync(targetConnection, RemoteLocation.Parse(folder), plan.DestinationAccountBinding, cancellationToken);
+
+        var chunk = fresh.Request.BufferMiB >= 8 ? 8 : fresh.Request.BufferMiB >= 4 ? 4 : fresh.Request.BufferMiB >= 2 ? 2 : 1;
+        var progressLock = new object();
+        await Parallel.ForEachAsync(pending, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = fresh.EffectiveParallelTransfers, CancellationToken = cancellationToken
+        }, async (file, token) =>
+        {
+            long fileBytes = 0;
+            void OnProgress(long bytes)
+            {
+                lock (progressLock)
+                {
+                    var latest = Math.Clamp(bytes, fileBytes, file.Length);
+                    copied += latest - fileBytes;
+                    fileBytes = latest;
+                    Report(MigrationPhase.Copying, Math.Min(plan.TotalBytes, alreadyVerified + copied), fresh.IdenticalFiles);
+                }
+            }
+            await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
+            {
+                lock (progressLock) Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
+            }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding);
+            OnProgress(file.Length);
+        });
+
+        Report(MigrationPhase.Verifying, plan.TotalBytes);
+        Dictionary<string, Entry> afterSource, afterDestination;
+        try
+        {
+            var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding, cancellationToken);
+            var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
+            afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken);
+            afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken);
+            await RequireAccountBindingAsync(sourceConnection, plan.SourceAccountBinding, cancellationToken);
+            await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
+        }
+        catch (DuplicateRemotePathException ex)
+        {
+            Report(MigrationPhase.Unverified, plan.TotalBytes);
+            return new(0, 0, fresh.Request, BytesCopied: copied, VerificationIssues:
+                [new(ex.RemotePath, "Duplicate provider paths prevent verification. Both objects were preserved.")], ProviderVerified: true);
+        }
+        var issues = new List<PlanIssue>();
+        var verified = 0;
+        long verifiedBytes = 0;
+        foreach (var file in plan.Files)
+        {
+            afterSource.TryGetValue(file.RelativePath, out var original);
+            afterDestination.TryGetValue(file.RelativePath, out var target);
+            if (original is null || original.IsDir || original.Size != file.Length || original.ModTime.ToUniversalTime() != file.ModifiedUtc ||
+                (file.SourceHashes is { Count: > 0 } && string.IsNullOrEmpty(CommonHash(file.SourceHashes, original.Hashes))) ||
+                target is null || target.IsDir || target.Size != file.Length)
+                issues.Add(new(file.RelativePath, "Source changed or destination size could not be verified."));
+            else if (string.IsNullOrEmpty(CommonHash(file.SourceHashes, target.Hashes)))
+                issues.Add(new(file.RelativePath, "No matching common provider hash. File is unverified."));
+            else { verified++; verifiedBytes += file.Length; }
+        }
+        foreach (var folder in fresh.DestinationDirectories)
+        {
+            var relative = RemoteLocation.Parse(folder).Folder[(destination.Folder.Length == 0 ? 0 : destination.Folder.Length + 1)..];
+            if (!afterDestination.TryGetValue(relative, out var target) || !target.IsDir)
+                issues.Add(new(relative, "Destination folder was not verified."));
+        }
+        Report(issues.Count == 0 ? MigrationPhase.Completed : MigrationPhase.Unverified, plan.TotalBytes, verified);
+        return new(verified, verifiedBytes, fresh.Request, BytesCopied: copied, VerificationIssues: issues, ProviderVerified: true);
+    }
+
+    private async Task RequireAccountBindingAsync(CloudConnection destination, string expectedBinding, CancellationToken token)
+    {
+        if (await publisher.GetAccountBindingAsync(destination, token) != expectedBinding)
+            throw new IOException($"Connection '{destination.Name}' account or root changed since review. Review a new migration plan.");
+    }
+
+    private static bool SameSnapshot(PlannedFile a, PlannedFile b) =>
+        a.RelativePath == b.RelativePath && a.SourcePath == b.SourcePath && a.DestinationPath == b.DestinationPath &&
+        a.Length == b.Length && a.ModifiedUtc == b.ModifiedUtc && CommonHash(a.SourceHashes, b.SourceHashes) != "";
+
+    private static async Task<RcloneResponse> RetryAsync(IRcloneRunner reader, IReadOnlyList<string> args, CancellationToken token)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var result = await reader.RunAsync(args, token);
+            if (attempt == 3 || result.Failure is not (RcloneFailure.Transient or RcloneFailure.RateLimited)) return result;
+            var delay = result.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1));
+            await Task.Delay(delay, token);
+        }
+    }
+
+    private static string[] Split(string text) => text.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    private static bool Matches(string patterns, string path) => Split(patterns).Any(pattern =>
+        FileSystemName.MatchesSimpleExpression(pattern, pattern.Contains('/') ? path : path.Split('/')[^1], false));
+}

@@ -16,7 +16,9 @@
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel x:Name="ConfigPanel" Spacing="12">
             <TextBlock Classes="section" Text="Source and destination"/>
+            <TextBlock Classes="caption" Text="For direct cloud folders, enter rclone://connection/folder. A destination folder can be new." TextWrapping="Wrap" />
             <TextBlock Text="Source file or folder"/>
+            <ComboBox x:Name="SourceRemoteBox" PlaceholderText="Choose a connected cloud source" HorizontalAlignment="Stretch" IsVisible="False"/>
             <Grid ColumnDefinitions="*,80,72" ColumnSpacing="6">
               <TextBox x:Name="SourceBox" PlaceholderText="Existing source path"/>
               <Button Grid.Column="1" Classes="outline" Content="Folder" Click="BrowseSourceClick"/>
@@ -24,6 +26,7 @@
             </Grid>
             <TextBlock x:Name="SelectionText" Classes="caption" TextWrapping="Wrap"/>
             <TextBlock Text="Destination folder"/>
+            <ComboBox x:Name="DestinationRemoteBox" PlaceholderText="Choose a connected cloud destination" HorizontalAlignment="Stretch" IsVisible="False"/>
             <Grid ColumnDefinitions="*,90" ColumnSpacing="6">
               <TextBox x:Name="DestinationBox" PlaceholderText="Existing destination folder"/>
               <Button Grid.Column="1" Classes="outline" Content="Browse" Click="BrowseDestinationClick"/>

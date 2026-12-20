@@ -4,4 +4,4 @@ DriveMover handles personal files and cloud authorization. Please use GitHub's p
 
 Include the affected version, a description of the impact, and reproducible steps using synthetic data. Do not perform destructive testing against third-party accounts.
 
-The initial native filesystem implementation keeps source files and prevents replacement of conflicting destination files. Provider-side cloud verification, secure OAuth storage and strict direct-cloud streaming are tracked on the project board.
+Native and direct-cloud transfers preserve source files by default and protect conflicting destination content. DriveMover uses a per-user Rclone configuration, restricted local IPC and a separate SQLite job database. OAuth tokens are excluded from job records, output and diagnostics. Credential storage and operating-system paging limitations are documented in [direct cloud and worker](docs/direct-cloud.md).

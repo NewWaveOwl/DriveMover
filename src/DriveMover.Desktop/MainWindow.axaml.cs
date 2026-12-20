@@ -15,7 +15,6 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContext = _viewModel;
-        Closing += (_, e) => { if (_viewModel.IsBusy) e.Cancel = true; };
     }
 
     private void TitleBarPressed(object? sender, PointerPressedEventArgs e)
@@ -31,8 +30,7 @@ public partial class MainWindow : Window
     private void MaximizeClick(object? sender, RoutedEventArgs e) => ToggleMaximized();
     private void CloseClick(object? sender, RoutedEventArgs e)
     {
-        if (_viewModel.IsBusy) _ = ShowInformationAsync("Migration running", "Pause the current transfer before closing. Background worker support is planned.");
-        else Close();
+        Close();
     }
     private void ToggleMaximized() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
@@ -54,7 +52,8 @@ public partial class MainWindow : Window
             return;
         }
         if (!_viewModel.CanStart || (fromExplorer && !_viewModel.CanReviewSelection)) return;
-        var dialog = new MigrationDialog(_viewModel.Router, _viewModel.SetupDefaults(fromExplorer));
+        var dialog = new MigrationDialog(_viewModel.Router, _viewModel.SetupDefaults(fromExplorer),
+            _viewModel.Drives.Where(drive => drive.Endpoint.IsDirectCloud).Select(drive => drive.Path).ToArray());
         var plan = await dialog.ShowDialog<MigrationPlan?>(this);
         if (plan is not null) await _viewModel.StartAsync(plan);
     }
@@ -74,8 +73,92 @@ public partial class MainWindow : Window
         if (folder is not null) _viewModel.AddFolder(folder);
     }
 
-    private void RefreshClick(object? sender, RoutedEventArgs e) => _viewModel.RefreshDrives();
+    private async void RefreshClick(object? sender, RoutedEventArgs e)
+    {
+        _viewModel.RefreshDrives();
+        await _viewModel.RefreshConnectionsAsync();
+    }
+
+    private async void InstallRcloneClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview || _viewModel.IsBusy) return;
+        await CloudOperationAsync("Install Rclone", token => _viewModel.Runtime.Provisioner.InstallAsync(token: token));
+    }
+
+    private async void ImportConfigClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview || _viewModel.IsBusy) return;
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Choose a dedicated Rclone config to import" });
+        if (files.FirstOrDefault()?.TryGetLocalPath() is { } path)
+            await CloudOperationAsync("Import connections", token => _viewModel.Runtime.Connections.ImportAsync(path, token));
+    }
+
+    private async void ConnectCloudClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview || _viewModel.IsBusy) return;
+        if (!_viewModel.Runtime.Provisioner.IsInstalled)
+        { await ShowInformationAsync("Install Rclone", "Install the pinned Rclone release in Connections before authorizing a cloud account."); return; }
+        var dialog = new Window { Title = "Connect cloud account", Width = 560, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var name = new TextBox { PlaceholderText = "Connection name (e.g. google)" };
+        var provider = new ComboBox { ItemsSource = new[] { "Google Drive", "Yandex Disk" }, SelectedIndex = 0, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch };
+        var scope = new ComboBox { ItemsSource = new[] { "Read existing files (drive.readonly)", "App-created files only (drive.file)", "Read and write existing files (drive)" }, SelectedIndex = 0, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch };
+        provider.SelectionChanged += (_, _) => scope.IsVisible = provider.SelectedIndex == 0;
+        var connect = new Button { Content = "Authorize in browser" };
+        connect.Classes.Add("primary");
+        connect.Click += (_, _) => dialog.Close(true);
+        dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
+            { new TextBlock { Text = "Choose provider and access level. Consent opens in your browser; no DriveMover account is required.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }, name, provider, scope, connect } };
+        if (!await dialog.ShowDialog<bool>(this)) return;
+        var backend = provider.SelectedIndex == 0 ? "drive" : "yandex";
+        var access = scope.SelectedIndex switch { 1 => "drive.file", 2 => "drive", _ => "drive.readonly" };
+        await CloudOperationAsync("Authorize cloud account", token => _viewModel.Runtime.Connections.ConnectAsync(name.Text ?? "", backend, access, token));
+    }
+
+    private async void ManageCloudClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview || _viewModel.IsBusy || sender is not Button { Tag: StorageEndpoint endpoint }) return;
+        var dialog = new Window { Title = endpoint.Name, Width = 520, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var panel = new StackPanel { Margin = new Thickness(22), Spacing = 12 };
+        panel.Children.Add(new TextBlock { Text = endpoint.Path, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        foreach (var action in new[] { "Test connection", "Reconnect in browser", "Disconnect local authorization" })
+        {
+            var button = new Button { Content = action };
+            button.Click += (_, _) => dialog.Close(action);
+            panel.Children.Add(button);
+        }
+        dialog.Content = panel;
+        var selected = await dialog.ShowDialog<string?>(this);
+        if (selected is null) return;
+        var remote = RemoteLocation.Parse(endpoint.Path).Name;
+        await CloudOperationAsync(selected, token => selected switch
+        {
+            "Test connection" => _viewModel.Runtime.Connections.TestAsync(remote, token),
+            "Reconnect in browser" => _viewModel.Runtime.Connections.ReconnectAsync(remote, token),
+            _ => _viewModel.Runtime.Connections.DisconnectAsync(remote, token)
+        });
+    }
+
+    private async Task CloudOperationAsync(string title, Func<CancellationToken, Task> operation)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var dialog = new Window { Title = title, Width = 470, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var cancel = new Button { Content = "Cancel" };
+        cancel.Click += (_, _) => cancellation.Cancel();
+        dialog.Closing += (_, _) => cancellation.Cancel();
+        dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
+            { new TextBlock { Text = "Working… Complete browser consent if prompted.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }, cancel } };
+        var shown = dialog.ShowDialog(this);
+        string? error = null;
+        try { await operation(cancellation.Token); }
+        catch (OperationCanceledException) { error = "Operation cancelled or timed out."; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or HttpRequestException)
+        { error = ex.Message; }
+        finally { dialog.Close(); await shown; }
+        await _viewModel.RefreshConnectionsAsync();
+        await ShowInformationAsync(title, error ?? "Completed successfully.");
+    }
     private void HistoryClick(object? sender, RoutedEventArgs e) => _viewModel.Navigate("History");
+    private async void LoadOlderJobsClick(object? sender, RoutedEventArgs e) => await _viewModel.LoadOlderJobsAsync();
     private async void DetailsClick(object? sender, RoutedEventArgs e)
     {
         if (_viewModel.CurrentJob is { } job) await ShowJobDetailsAsync(job);
@@ -106,6 +189,7 @@ public partial class MainWindow : Window
     }
     private async Task ShowJobDetailsAsync(JobViewModel job)
     {
+        await _viewModel.LoadJobDetailsAsync(job);
         if (!job.CanCleanup || _viewModel.Preview || _viewModel.IsBusy)
         {
             await ShowInformationAsync("Migration details", MainViewModel.DescribeJob(job));

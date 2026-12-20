@@ -1,0 +1,361 @@
+using System.Text.Json;
+using DriveMover.Application;
+using DriveMover.Domain;
+using DriveMover.Engines.Native;
+using DriveMover.Engines.Rclone;
+
+namespace DriveMover.Tests;
+
+public sealed class RcloneTests : IDisposable
+{
+    private readonly string _root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "DriveMover.Tests", Guid.NewGuid().ToString("N"))).FullName;
+    private static readonly MigrationRequest Request = new("rclone://yandex/source", "rclone://google/target", 1, true);
+
+    private RcloneTransferEngine Engine(FakeRunner runner)
+    {
+        var config = Path.Combine(_root, "synthetic.conf");
+        File.WriteAllText(config, "");
+        return new(runner, new CloudConnections(runner, config), runner);
+    }
+
+    [Fact]
+    public async Task DirectCloudPlanCopiesOnlyMissingFilesAndVerifiesHashesAndFolders()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        Assert.True(plan.CanStart);
+        Assert.Equal(2, plan.Files.Count);
+        Assert.Equal(1, plan.IdenticalFiles);
+        Assert.Equal(3, plan.TransferBytes);
+        Assert.DoesNotContain(runner.Commands, command => command[0] is "copy" or "mkdir");
+
+        var result = await engine.ExecutePlanAsync(plan);
+        Assert.True(result.ProviderVerified);
+        Assert.Equal(2, result.FilesVerified);
+        Assert.Empty(result.VerificationIssues!);
+        Assert.Contains("extra.txt", runner.Destination.Select(entry => entry.Path));
+        Assert.Contains("empty", runner.Destination.Select(entry => entry.Path));
+        var copy = Assert.Single(runner.Published);
+        Assert.Equal("rclone://yandex/source/new.txt", copy.SourcePath);
+        Assert.Equal("rclone://google/target/new.txt", copy.DestinationPath);
+        Assert.DoesNotContain(runner.Commands, command => command[0] is "copy" or "delete" or "move" or "sync");
+        var resumed = await engine.ExecutePlanAsync(plan);
+        Assert.Equal(0, resumed.BytesCopied);
+        Assert.Single(runner.Published);
+    }
+
+    [Fact]
+    public async Task ReportsHashMismatchAndNeverReplacesExistingFile()
+    {
+        var runner = new FakeRunner { WrongCopiedHash = true };
+        var engine = Engine(runner);
+        var result = await engine.CopyAsync(Request);
+        Assert.Equal(1, result.FilesVerified);
+        Assert.Single(result.VerificationIssues!);
+        var later = await engine.PlanAsync(Request);
+        Assert.False(later.CanStart);
+        Assert.Equal(1, later.Conflicts);
+    }
+
+    [Fact]
+    public async Task ConcurrentGoogleDuplicateIsPreservedAndReportedUnverified()
+    {
+        var runner = new FakeRunner { DuplicateAfterPublication = true };
+        var result = await Engine(runner).CopyAsync(Request);
+        Assert.Contains(result.VerificationIssues!, issue => issue.Path == "new.txt" && issue.IsBlocking);
+        Assert.Equal(0, result.FilesVerified);
+        Assert.Equal(2, runner.Destination.Count(entry => entry.Path == "new.txt"));
+        Assert.DoesNotContain(runner.Commands, command => command[0] is "copy" or "delete" or "move" or "sync");
+    }
+
+    [Fact]
+    public async Task ReviewedPlanCannotPublishAfterDestinationAccountChangesOrWithoutBinding()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        Assert.NotNull(plan.DestinationAccountBinding);
+        Assert.NotNull(plan.SourceAccountBinding);
+        await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan with { DestinationAccountBinding = null }));
+        await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan with { SourceAccountBinding = null }));
+        runner.AccountBinding = "different-synthetic-account";
+        var error = await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan));
+        Assert.Contains("account or root changed", error.Message);
+        Assert.Empty(runner.Published);
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "mkdir");
+    }
+
+    [Fact]
+    public async Task ReviewedPlanCannotReadChangedSourceAccount()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        runner.SourceBinding = "different-source-account";
+        await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan));
+        Assert.Empty(runner.Published);
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "mkdir");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [InlineData(5)]
+    public async Task UnsupportedProviderDocumentsBlockPlan(int? minimumBytes)
+    {
+        var runner = new FakeRunner();
+        runner.Source.Add(new FakeEntry("doc.gdoc", -1, false, null, "application/vnd.google-apps.document"));
+        var plan = await Engine(runner).PlanAsync(Request with { Filter = new(MinimumBytes: minimumBytes) });
+        Assert.False(plan.CanStart);
+        Assert.Contains(plan.Issues, issue => issue.Path == "doc.gdoc" && issue.IsBlocking);
+    }
+
+    [Fact]
+    public async Task ProviderPublicationRetriesAndQuotaStops()
+    {
+        var runner = new FakeRunner { Failures = new Queue<RcloneFailure>([RcloneFailure.RateLimited]) };
+        var result = await Engine(runner).CopyAsync(Request);
+        Assert.Equal(2, result.FilesVerified);
+        Assert.Equal(2, runner.PublicationAttempts);
+        var quota = new FakeRunner { Failures = new Queue<RcloneFailure>([RcloneFailure.Quota]) };
+        var ex = await Assert.ThrowsAsync<RcloneException>(() => Engine(quota).CopyAsync(Request));
+        Assert.Equal(RcloneFailure.Quota, ex.Failure);
+        Assert.Equal(1, quota.PublicationAttempts);
+    }
+
+    [Fact]
+    public void StrictRoutingRefusesMountedMixedAndNativeCloudRoutes()
+    {
+        var router = new MigrationRouter([new NativeTransferEngine(), Engine(new FakeRunner())]);
+        Assert.Equal(EnginePreference.Rclone, router.Select(Request).Kind);
+        Assert.Throws<NotSupportedException>(() => router.Select(Request with { SourcePath = "G:/mounted" }));
+        Assert.Throws<NotSupportedException>(() => router.Select(Request with { Engine = EnginePreference.Native }));
+        Assert.Throws<ArgumentException>(() => RemoteLocation.Parse("rclone://remote/../escape"));
+        Assert.Throws<ArgumentException>(() => RemoteLocation.Parse("rclone://c/synthetic"));
+        Assert.Throws<ArgumentException>(() => new RemoteLocation("C", "synthetic").Argument);
+    }
+
+    [Fact]
+    public void ConfigInspectionReturnsNamesAndScopesWithoutTokensAndRejectsUnsafeBackends()
+    {
+        var connections = CloudConnections.ReadConnections("""
+            {"google":{"type":"drive","scope":"drive.readonly","token":"synthetic-secret"},"yd":{"type":"yandex","token":"synthetic"}}
+            """);
+        Assert.Equal(2, connections.Count);
+        Assert.DoesNotContain("synthetic", JsonSerializer.Serialize(connections));
+        Assert.Throws<IOException>(() => CloudConnections.ReadConnections("""{"bad":{"type":"local"}}"""));
+        Assert.Throws<IOException>(() => CloudConnections.ReadConnections("""{"bad":{"type":"drive","token_url":"https://example.invalid"}}"""));
+        Assert.Throws<IOException>(() => CloudConnections.ReadConnections("""{"c":{"type":"drive"}}"""));
+    }
+
+    [Fact]
+    public async Task ProvisioningRefusesTamperedReleaseArchive()
+    {
+        var archive = Path.Combine(_root, "fake.zip");
+        await File.WriteAllTextAsync(archive, "synthetic invalid archive");
+        var provisioner = new RcloneProvisioner(_root);
+        await Assert.ThrowsAsync<IOException>(() => provisioner.InstallAsync(archive));
+        Assert.False(provisioner.IsInstalled);
+    }
+
+    [Fact]
+    public async Task PinnedWindowsRcloneCannotUseDriveLetterRemotesThroughDriveMover()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var provisioner = new RcloneProvisioner(_root);
+        await provisioner.InstallAsync();
+        var letter = Path.GetPathRoot(_root)![0].ToString().ToLowerInvariant();
+        var fixture = Path.Combine(_root, "fixture");
+        Directory.CreateDirectory(fixture);
+        await File.WriteAllTextAsync(Path.Combine(fixture, "synthetic.txt"), "test");
+        var unsafeConfig = Path.Combine(_root, "unsafe.conf");
+        await File.WriteAllTextAsync(unsafeConfig, $"[{letter}]\ntype = drive\nscope = drive.readonly\n");
+        var raw = new RcloneProcess(provisioner, unsafeConfig);
+        // This deliberately demonstrates the ambiguity using only an isolated synthetic local directory.
+        var local = await raw.RunAsync(["lsjson", letter + ":" + fixture[2..].Replace('\\', '/')], CancellationToken.None);
+        local.RequireSuccess();
+        Assert.Contains("synthetic.txt", local.Output);
+        var config = Path.Combine(_root, "managed.conf");
+        var connections = new CloudConnections(new RcloneProcess(provisioner, config), config);
+        await Assert.ThrowsAsync<IOException>(() => connections.ImportAsync(unsafeConfig));
+        Assert.False(File.Exists(config));
+        await Assert.ThrowsAsync<ArgumentException>(() => connections.ConnectAsync(letter, "drive", "drive.readonly"));
+        await Assert.ThrowsAsync<ArgumentException>(() => connections.TestAsync(letter));
+        Assert.Throws<ArgumentException>(() => RemoteLocation.Parse($"rclone://{letter}/fixture"));
+
+        // Exercise the real binary's streaming stdout and authenticated RC process lifetime.
+        // A test-only local backend is deliberately never imported into DriveMover.
+        var localTestConfig = Path.Combine(_root, "local-test-only.conf");
+        await File.WriteAllTextAsync(localTestConfig, "[syntheticlocal]\ntype = local\n");
+        var streamRunner = new RcloneProcess(provisioner, localTestConfig);
+        var synthetic = new RemoteLocation("syntheticlocal", Path.Combine(fixture, "synthetic.txt").Replace('\\', '/'));
+        using var streamed = new MemoryStream();
+        await streamRunner.ReadFileAsync(synthetic, (stream, token) => stream.CopyToAsync(streamed, token), CancellationToken.None);
+        Assert.Equal("test", System.Text.Encoding.UTF8.GetString(streamed.ToArray()));
+    }
+
+    [Fact]
+    public async Task MissingSourcePreservesRcloneFailure()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var p = new RcloneProvisioner(_root);
+        await p.InstallAsync();
+        var config = Path.Combine(_root, "synthetic.conf");
+        File.WriteAllText(config, "[syntheticlocal]\ntype = local\n");
+        var runner = new RcloneProcess(p, config);
+        var source = new RemoteLocation("syntheticlocal", Path.Combine(_root, "missing", "file.txt").Replace('\\', '/'));
+        var baseline = await runner.RunAsync(["cat", source.Argument], default);
+        Assert.NotEqual(0, baseline.ExitCode);
+        var error = await Assert.ThrowsAsync<RcloneException>(() => runner.ReadFileAsync(source, async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
+        Assert.Equal(baseline.Failure, error.Failure);
+        var shortFile = Path.Combine(_root, "short.txt");
+        await File.WriteAllTextAsync(shortFile, "short");
+        var shorter = new RemoteLocation("syntheticlocal", shortFile.Replace('\\', '/'));
+        await Assert.ThrowsAsync<EndOfStreamException>(() => runner.ReadFileAsync(shorter,
+            async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
+    }
+
+    [Fact]
+    public async Task PinnedRcloneSnapshotReadsOnlyTheCapturedConfiguration()
+    {
+        var provisioner = new RcloneProvisioner(_root);
+        await provisioner.InstallAsync();
+        var first = Directory.CreateDirectory(Path.Combine(_root, "reviewed-source"));
+        var second = Directory.CreateDirectory(Path.Combine(_root, "changed-source"));
+        await File.WriteAllTextAsync(Path.Combine(first.FullName, "file.txt"), "AAA");
+        await File.WriteAllTextAsync(Path.Combine(second.FullName, "file.txt"), "BBB");
+        var config = Path.Combine(_root, "dedicated-test.conf");
+        var remote = new RemoteLocation("syntheticremote", "file.txt");
+        // Only the test harness uses a local alias. Production imports and plans allow only
+        // the two supported cloud backends. This exercises the actual binary without accounts.
+        await File.WriteAllTextAsync(config, $"[syntheticremote]\ntype = alias\nremote = {first.FullName.Replace('\\', '/')}\n");
+        var live = new RcloneProcess(provisioner, config);
+        var snapshot = new RcloneReadSnapshot(remote.Name, new Dictionary<string, string>
+        {
+            ["type"] = "alias", ["remote"] = first.FullName.Replace('\\', '/')
+        });
+        var bound = live.WithSnapshot(snapshot);
+        await File.WriteAllTextAsync(config, $"[syntheticremote]\ntype = alias\nremote = {second.FullName.Replace('\\', '/')}\n");
+        var raw = await live.RunAsync(["cat", remote.Argument], default);
+        raw.RequireSuccess();
+        Assert.Equal("BBB", raw.Output);
+        using var streamed = new MemoryStream();
+        await bound.ReadFileAsync(remote, (stream, token) => stream.CopyToAsync(streamed, token), default);
+        Assert.Equal("AAA", System.Text.Encoding.UTF8.GetString(streamed.ToArray()));
+        var listing = await bound.RunAsync(["lsjson", remote.Name + ":", "--recursive", "--hash"], default);
+        listing.RequireSuccess();
+        var hash = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes("AAA")));
+        Assert.Contains(hash, listing.Output, StringComparison.OrdinalIgnoreCase);
+        await Assert.ThrowsAsync<IOException>(() => bound.RunAsync(["mkdir", remote.Name + ":new"], default));
+        await Assert.ThrowsAsync<IOException>(() => bound.RunAsync(["lsjson", remote.Name + ":", "--config", config], default));
+
+        var yandexConfig = Path.Combine(_root, "numeric-yandex.conf");
+        await File.WriteAllTextAsync(yandexConfig, "[syntheticyandex]\ntype = yandex\napp_folder = 1\ntoken = {\"access_token\":\"synthetic-only\"}\n");
+        var yandexRunner = new RcloneProcess(provisioner, yandexConfig);
+        var connections = new CloudConnections(yandexRunner, yandexConfig);
+        var connection = await connections.RequireAsync("syntheticyandex", default);
+        var access = await connections.AccessAsync(connection, default);
+        Assert.True(access.AppFolder);
+        Assert.Equal("true", access.ReadSnapshot(connection).Options["app_folder"]);
+    }
+
+    public void Dispose()
+    {
+        // Windows can keep a recently executed test binary locked briefly after process exit.
+        for (var attempt = 0; ; attempt++)
+        {
+            if (!Directory.Exists(_root)) return;
+            try { Directory.Delete(_root, true); return; }
+            catch (IOException) when (attempt < 10) { Thread.Sleep(200); }
+            catch (UnauthorizedAccessException) when (attempt < 10) { Thread.Sleep(200); }
+        }
+    }
+
+    private sealed record FakeEntry(string Path, long Size, bool IsDir, Dictionary<string, string>? Hashes, string? MimeType = null)
+    {
+        public DateTime ModTime => new(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    }
+
+    private sealed class FakeRunner : IRcloneRunner, ICloudPublisher
+    {
+        private static FakeEntry File(string path, string hash) => new(path, 3, false, new() { ["md5"] = hash });
+        public List<FakeEntry> Source { get; } = [File("new.txt", "newhash"), File("same.txt", "samehash"), new("empty", -1, true, null)];
+        public List<FakeEntry> Destination { get; } = [File("same.txt", "samehash"), File("extra.txt", "extra")];
+        public List<string[]> Commands { get; } = [];
+        public List<PlannedFile> Published { get; } = [];
+        public int PublicationAttempts { get; private set; }
+        public bool WrongCopiedHash { get; init; }
+        public bool DuplicateAfterPublication { get; init; }
+        public Queue<RcloneFailure> Failures { get; init; } = new();
+        public string AccountBinding { get; set; } = "reviewed-synthetic-account";
+        public string SourceBinding { get; set; } = "reviewed-synthetic-source";
+
+        public Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token, string? input = null, Action<long>? transferred = null)
+        {
+            token.ThrowIfCancellationRequested();
+            Commands.Add(args.ToArray());
+            string output = "";
+            switch (args[0])
+            {
+                case "config":
+                    output = """{"yandex":{"type":"yandex"},"google":{"type":"drive","scope":"drive"}}""";
+                    break;
+                case "lsjson":
+                    output = JsonSerializer.Serialize(args[1].StartsWith("yandex:") ? Source : Destination);
+                    break;
+                case "about":
+                    output = """{"free":100000}""";
+                    break;
+                case "mkdir":
+                    if (args[1] == "google:target/empty" && !Destination.Any(entry => entry.Path == "empty"))
+                        Destination.Add(new("empty", -1, true, null));
+                    break;
+                default: throw new InvalidOperationException("Unexpected synthetic Rclone command.");
+            }
+            return Task.FromResult(new RcloneResponse(0, output, RcloneFailure.None));
+        }
+
+        public Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token) =>
+            throw new InvalidOperationException("The fake publisher owns synthetic payloads.");
+
+        public IRcloneRunner WithSnapshot(RcloneReadSnapshot snapshot) => this;
+
+        public Task<string> GetAccountBindingAsync(CloudConnection connection, CancellationToken token) =>
+            Task.FromResult(connection.Name == "yandex" ? SourceBinding : AccountBinding);
+
+        public async Task<BoundCloudRead> BindReadAsync(CloudConnection connection, string? expectedBinding, CancellationToken token)
+        {
+            var binding = await GetAccountBindingAsync(connection, token);
+            if (expectedBinding is not null && expectedBinding != binding) throw new IOException("Cloud account or root changed.");
+            return new(binding, new RcloneReadSnapshot(connection.Name, new Dictionary<string, string> { ["type"] = connection.Provider }));
+        }
+
+        public async Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token)
+        {
+            Assert.Equal(AccountBinding, expectedBinding);
+            (await RunAsync(["mkdir", directory.Argument], token)).RequireSuccess();
+        }
+
+        public Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
+        {
+            Assert.Equal(AccountBinding, expectedBinding);
+            Assert.Equal(SourceBinding, expectedSourceBinding);
+            token.ThrowIfCancellationRequested();
+            PublicationAttempts++;
+            while (Failures.TryDequeue(out var failure))
+            {
+                if (failure != RcloneFailure.RateLimited) throw new RcloneException(failure);
+                retrying();
+                PublicationAttempts++;
+            }
+            Published.Add(file);
+            var path = file.RelativePath;
+            if (Destination.Any(entry => entry.Path == path)) throw new RcloneException(RcloneFailure.Conflict);
+            Destination.Add(WrongCopiedHash ? File(path, "wrong") : Source.Single(entry => entry.Path == path));
+            if (DuplicateAfterPublication) Destination.Add(File(path, "concurrent-hash"));
+            progress(file.Length);
+            return Task.CompletedTask;
+        }
+    }
+}

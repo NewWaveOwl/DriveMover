@@ -28,8 +28,10 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
     {
         ValidateResources(request);
 
+        var sourceRemote = RemoteLocation.IsRemote(request.SourcePath);
+        var destinationRemote = RemoteLocation.IsRemote(request.DestinationPath);
         var requested = request.Engine == EnginePreference.Automatic
-            ? (request.ZeroLocalFileCopies ? EnginePreference.Rclone : EnginePreference.Native)
+            ? (request.ZeroLocalFileCopies || sourceRemote || destinationRemote ? EnginePreference.Rclone : EnginePreference.Native)
             : request.Engine;
 
         var engine = _engines.FirstOrDefault(e => e.Kind == requested);
@@ -38,6 +40,11 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
 
         if (request.ZeroLocalFileCopies && !engine.SupportsZeroLocalFileCopies)
             throw new NotSupportedException("Zero Local File Copies requires a direct cloud engine. Mounted drives may cache data.");
+
+        if (requested == EnginePreference.Rclone && (!sourceRemote || !destinationRemote))
+            throw new NotSupportedException("Direct transfers require two named rclone:// cloud endpoints.");
+        if (requested == EnginePreference.Native && (sourceRemote || destinationRemote))
+            throw new NotSupportedException("Direct cloud endpoints require the Rclone engine.");
 
         return engine;
     }
