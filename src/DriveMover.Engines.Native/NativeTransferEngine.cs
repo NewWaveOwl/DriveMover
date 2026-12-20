@@ -1,172 +1,223 @@
-using System.Buffers;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using DriveMover.Application;
 using DriveMover.Domain;
+using static DriveMover.Engines.Native.NativePathSafety;
 
 namespace DriveMover.Engines.Native;
 
 public sealed class NativeTransferEngine : ITransferEngine
 {
+    private readonly NativeMigrationPlanner _planner = new();
     public EnginePreference Kind => EnginePreference.Native;
     public bool SupportsZeroLocalFileCopies => false;
+
+    public Task<MigrationPlan> PlanAsync(MigrationRequest request, CancellationToken cancellationToken = default) =>
+        Task.Run(() => _planner.CreateAsync(request, cancellationToken), cancellationToken);
 
     public async Task<MigrationResult> CopyAsync(MigrationRequest request,
         IProgress<MigrationProgress>? progress = null, CancellationToken cancellationToken = default)
     {
-        if (request.ZeroLocalFileCopies)
-            throw new NotSupportedException("The native filesystem engine cannot guarantee zero local file copies.");
-        if (request.BufferMiB is < 1 or > 256)
-            throw new ArgumentOutOfRangeException(nameof(request), "Invalid buffer size.");
-
-        var source = Path.GetFullPath(request.SourcePath);
-        var destination = Path.GetFullPath(request.DestinationPath);
-        if (!File.Exists(source) && !Directory.Exists(source)) throw new DirectoryNotFoundException(source);
-        if (!Directory.Exists(destination)) throw new DirectoryNotFoundException(destination);
-        RejectLink(source);
-        RejectDestinationAliases(destination);
-
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (string.Equals(Path.TrimEndingDirectorySeparator(source), Path.TrimEndingDirectorySeparator(destination), comparison) ||
-            (Directory.Exists(source) && IsWithin(destination, source, comparison)))
-            throw new IOException("Destination cannot be the source or one of its descendants.");
-
+        if (request.ConflictPolicy == ConflictPolicy.ReplaceApproved)
+            throw new InvalidOperationException("Replacement requires an explicitly reviewed migration plan.");
         progress?.Report(new MigrationProgress(MigrationPhase.Scanning, 0, 0, 0, 0));
-        var plan = await Task.Run(() => BuildPlan(source, destination, cancellationToken), cancellationToken).ConfigureAwait(false);
-        var total = plan.Files.Sum(f => f.Length);
-        long verifiedBytes = 0;
-        var verifiedFiles = 0;
-        var buffer = ArrayPool<byte>.Shared.Rent(checked(request.BufferMiB * 1024 * 1024));
-        try
+        var plan = await PlanAsync(request, cancellationToken).ConfigureAwait(false);
+        return await CopyValidatedPlanAsync(plan, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MigrationResult> ExecutePlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        RequireRunnable(plan);
+        progress?.Report(new MigrationProgress(MigrationPhase.Scanning, 0, 0, 0, 0));
+        var current = await PlanAsync(plan.Request, cancellationToken).ConfigureAwait(false);
+        RequireRunnable(current);
+        ValidateReviewedPlan(plan, current);
+        return await CopyValidatedPlanAsync(current, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void RequireRunnable(MigrationPlan plan)
+    {
+        if (!plan.CanStart)
         {
-            foreach (var directory in plan.Directories)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                Directory.CreateDirectory(directory);
-                RejectDestinationAliases(directory);
-            }
-
-            foreach (var entry in plan.Files)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                RejectDestinationAliases(Path.GetDirectoryName(entry.Destination)!);
-                var currentVerified = verifiedBytes;
-                await CopyAndVerifyAsync(entry, buffer, bytes => progress?.Report(
-                    new MigrationProgress(MigrationPhase.Copying, total, currentVerified + bytes,
-                        plan.Files.Count, verifiedFiles, entry.RelativePath)), cancellationToken).ConfigureAwait(false);
-
-                verifiedBytes += entry.Length;
-                verifiedFiles++;
-                progress?.Report(new MigrationProgress(MigrationPhase.Verifying, total,
-                    verifiedBytes, plan.Files.Count, verifiedFiles, entry.RelativePath));
-            }
+            var details = plan.Issues.FirstOrDefault(issue => issue.IsBlocking);
+            var conflict = plan.Files.FirstOrDefault(file => file.Disposition == FileDisposition.Conflict);
+            throw new IOException(details is not null ? $"{details.Path}: {details.Message}"
+                : $"Different destination entry already exists: {conflict?.RelativePath}");
         }
-        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
-
-        progress?.Report(new MigrationProgress(MigrationPhase.Completed, total,
-            verifiedBytes, plan.Files.Count, verifiedFiles));
-        return new MigrationResult(verifiedFiles, verifiedBytes);
     }
 
-    private static bool IsWithin(string candidate, string parent, StringComparison comparison)
+    private static void ValidateReviewedPlan(MigrationPlan approved, MigrationPlan current)
     {
-        var prefix = Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar;
-        return candidate.StartsWith(prefix, comparison);
-    }
-
-    private static void RejectLink(string path)
-    {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new NotSupportedException($"Links or cloud placeholders are unsupported by the native engine: {path}");
-    }
-
-    private static void RejectDestinationAliases(string path)
-    {
-        for (var d = new DirectoryInfo(path); d is not null; d = d.Parent)
-            if (d.Exists && (d.Attributes & FileAttributes.ReparsePoint) != 0)
-                throw new NotSupportedException($"The destination contains a filesystem link: {d.FullName}");
-    }
-
-    private static CopyPlan BuildPlan(string source, string destination, CancellationToken token)
-    {
-        var plan = new CopyPlan();
-        if (File.Exists(source))
+        if (approved.Files.Count != current.Files.Count ||
+            !new HashSet<string>(approved.DestinationDirectories, Comparer).SetEquals(current.DestinationDirectories))
+            throw new IOException("The selection changed. Review a fresh migration plan before continuing.");
+        var previous = approved.Files.ToDictionary(file => file.RelativePath, Comparer);
+        foreach (var file in current.Files)
         {
-            AddFile(source, Path.GetFileName(source), destination, plan);
-            return plan;
+            if (!previous.TryGetValue(file.RelativePath, out var original) ||
+                !Equal(original.SourcePath, file.SourcePath) || !Equal(original.DestinationPath, file.DestinationPath) ||
+                original.Length != file.Length || original.ModifiedUtc != file.ModifiedUtc ||
+                (file.Disposition != FileDisposition.Identical &&
+                 (file.Disposition != original.Disposition || file.DestinationHash != original.DestinationHash)))
+                throw new IOException($"Migration plan changed for {file.RelativePath}. Review it again before copying.");
         }
+    }
 
-        var pending = new Stack<string>();
-        pending.Push(source);
-        while (pending.TryPop(out var current))
+    private static async Task<MigrationResult> CopyValidatedPlanAsync(MigrationPlan plan,
+        IProgress<MigrationProgress>? progress, CancellationToken token)
+    {
+        RequireRunnable(plan);
+        token.ThrowIfCancellationRequested();
+        CheckAncestors(plan.Request.DestinationPath);
+        if (plan.Files.Any(file => file.Disposition != FileDisposition.Identical) ||
+            plan.DestinationDirectories.Any(directory => !Directory.Exists(directory)))
+            ProbeWritableDestination(plan.Request.DestinationPath);
+        foreach (var directory in plan.DestinationDirectories)
         {
             token.ThrowIfCancellationRequested();
-            foreach (var item in Directory.EnumerateFileSystemEntries(current))
+            CheckAncestors(directory);
+            Directory.CreateDirectory(directory);
+            CheckAncestors(directory);
+        }
+
+        var total = plan.TotalBytes;
+        var receipts = new VerifiedFile[plan.Files.Count];
+        var next = -1;
+        var transferred = 0L;
+        var actualCopied = 0L;
+        var verifiedBytes = 0L;
+        var verifiedFiles = 0;
+        var progressLock = new object();
+        var stopwatch = Stopwatch.StartNew();
+        long lastReport = -100;
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var workerToken = cancellation.Token;
+
+        void Report(long bytes, bool copied, string file)
+        {
+            lock (progressLock)
             {
-                token.ThrowIfCancellationRequested();
-                RejectLink(item);
-                var relative = Path.GetRelativePath(source, item);
-                if (Directory.Exists(item))
-                {
-                    plan.Directories.Add(Path.Combine(destination, relative));
-                    pending.Push(item);
-                }
-                else
-                    AddFile(item, relative, destination, plan);
+                transferred += bytes;
+                if (copied) actualCopied += bytes;
+                if (stopwatch.ElapsedMilliseconds - lastReport < 100) return;
+                lastReport = stopwatch.ElapsedMilliseconds;
+                progress?.Report(new MigrationProgress(MigrationPhase.Copying, total, transferred,
+                    plan.Files.Count, verifiedFiles, file, actualCopied));
             }
         }
 
-        return plan;
-    }
-
-    private static void AddFile(string path, string relative, string destination, CopyPlan plan)
-    {
-        var info = new FileInfo(path);
-        if (!info.Exists) throw new IOException($"File disappeared during scanning: {path}");
-        plan.Files.Add(new CopyEntry(path, Path.Combine(destination, relative), relative, info.Length, info.LastWriteTimeUtc));
-    }
-
-    private static void AssertSourceUnchanged(CopyEntry entry)
-    {
-        var current = new FileInfo(entry.Source);
-        if (!current.Exists || current.Length != entry.Length || current.LastWriteTimeUtc != entry.Modified)
-            throw new IOException($"Source changed during migration: {entry.RelativePath}");
-    }
-
-    private static FileStream OpenRead(string path) => new(path, FileMode.Open, FileAccess.Read,
-        FileShare.Read, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-    private static async Task<byte[]> HashAsync(string path, CancellationToken token)
-    {
-        await using var stream = OpenRead(path);
-        return await SHA256.HashDataAsync(stream, token).ConfigureAwait(false);
-    }
-
-    private static async Task CopyAndVerifyAsync(CopyEntry entry, byte[] buffer, Action<long> report,
-        CancellationToken token)
-    {
-        AssertSourceUnchanged(entry);
-        if (Directory.Exists(entry.Destination)) throw new IOException($"A destination folder conflicts with {entry.RelativePath}.");
-        if (File.Exists(entry.Destination))
+        async Task WorkerAsync()
         {
-            RejectLink(entry.Destination);
-            var sourceHash = await HashAsync(entry.Source, token).ConfigureAwait(false);
-            var destinationHash = await HashAsync(entry.Destination, token).ConfigureAwait(false);
-            AssertSourceUnchanged(entry);
-            if (!sourceHash.AsSpan().SequenceEqual(destinationHash))
-                throw new IOException($"Different destination file already exists: {entry.RelativePath}");
-            return;
+            // The budget governs payload buffers. Protocol, metadata and hash buffers are separate.
+            byte[]? buffer = null;
+            try
+            {
+                while (true)
+                {
+                    workerToken.ThrowIfCancellationRequested();
+                    var index = Interlocked.Increment(ref next);
+                    if (index >= plan.Files.Count) return;
+                    var file = plan.Files[index];
+                    if (file.Disposition != FileDisposition.Identical)
+                        buffer ??= GC.AllocateUninitializedArray<byte>(checked(plan.Request.BufferMiB * 1024 * 1024));
+                    var receipt = await CopyFileAsync(file, buffer, (bytes, copied) => Report(bytes, copied, file.RelativePath),
+                        workerToken).ConfigureAwait(false);
+                    receipts[index] = receipt;
+                    lock (progressLock)
+                    {
+                        verifiedFiles++;
+                        verifiedBytes += receipt.Length;
+                        progress?.Report(new MigrationProgress(MigrationPhase.Verifying, total,
+                            transferred, plan.Files.Count, verifiedFiles, file.RelativePath, actualCopied));
+                    }
+                }
+            }
+            catch (OutOfMemoryException ex)
+            {
+                cancellation.Cancel();
+                throw new IOException("Unable to allocate the configured transfer buffer. Review the memory budget.", ex);
+            }
+            catch
+            {
+                cancellation.Cancel();
+                throw;
+            }
+            finally { if (buffer is not null) CryptographicOperations.ZeroMemory(buffer); }
         }
 
-        var directory = Path.GetDirectoryName(entry.Destination)!;
-        var temporary = Path.Combine(directory, $".drivemover-{Guid.NewGuid():N}.partial");
+        progress?.Report(new MigrationProgress(MigrationPhase.Copying, total, 0, plan.Files.Count, 0));
+        var workers = Enumerable.Range(0, Math.Min(plan.EffectiveParallelTransfers, plan.Files.Count))
+            .Select(_ => Task.Run(WorkerAsync, CancellationToken.None)).ToArray();
+        await Task.WhenAll(workers).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        progress?.Report(new MigrationProgress(MigrationPhase.Completed, total, verifiedBytes,
+            plan.Files.Count, verifiedFiles, ActualBytesCopied: actualCopied));
+        return new MigrationResult(verifiedFiles, verifiedBytes, plan.Request, receipts, actualCopied);
+    }
+
+    private static void ProbeWritableDestination(string destination)
+    {
+        // A dry run creates nothing. Test write access immediately before a real transfer.
+        var path = Path.Combine(destination, $".drivemover-{Guid.NewGuid():N}.probe");
         var created = false;
         try
         {
-            byte[] expected;
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                created = true;
+        }
+        finally
+        {
+            if (created) File.Delete(path);
+        }
+    }
+
+    private static async Task<VerifiedFile> CopyFileAsync(PlannedFile file, byte[]? buffer,
+        Action<long, bool> report, CancellationToken token)
+    {
+        CheckSource(file);
+        CheckAncestors(file.DestinationPath);
+        var attributes = TryAttributes(file.DestinationPath);
+        if (attributes.HasValue)
+        {
+            RequireSafeExisting(file.DestinationPath);
+            if (attributes.Value.HasFlag(FileAttributes.Directory))
+                throw new IOException($"A destination folder conflicts with {file.RelativePath}.");
+            var sourceHash = await HashAsync(file.SourcePath, token).ConfigureAwait(false);
+            var destinationHash = await HashAsync(file.DestinationPath, token).ConfigureAwait(false);
+            CheckSource(file);
+            if (sourceHash == destinationHash)
+            {
+                report(file.Length, false);
+                return Receipt(file, sourceHash);
+            }
+            if (file.Disposition != FileDisposition.Replace || destinationHash != file.DestinationHash)
+                throw new IOException($"Destination changed or conflicts: {file.RelativePath}");
+        }
+        else if (file.Disposition == FileDisposition.Replace || file.Disposition == FileDisposition.Identical)
+        {
+            throw new IOException($"The reviewed destination disappeared: {file.RelativePath}");
+        }
+
+        if (buffer is null) throw new IOException($"The verified destination changed: {file.RelativePath}");
+        return await TransferAndPublishAsync(file, buffer, bytes => report(bytes, true), token).ConfigureAwait(false);
+    }
+
+    private static async Task<VerifiedFile> TransferAndPublishAsync(PlannedFile file, byte[] buffer,
+        Action<long> report, CancellationToken token)
+    {
+        var directory = Path.GetDirectoryName(file.DestinationPath)!;
+        var temporary = Path.Combine(directory, $".drivemover-{Guid.NewGuid():N}.partial");
+        var backup = Path.Combine(directory, $".drivemover-{Guid.NewGuid():N}.backup");
+        var created = false;
+        var replaced = false;
+        try
+        {
+            string expected;
             using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
-                long sent = 0;
-                await using var input = OpenRead(entry.Source);
+                await using var input = OpenRead(file.SourcePath);
                 await using var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
                     FileShare.None, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 created = true;
@@ -175,19 +226,41 @@ public sealed class NativeTransferEngine : ITransferEngine
                 {
                     await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
                     hash.AppendData(buffer, 0, count);
-                    sent += count;
-                    report(sent);
+                    report(count);
                 }
                 await output.FlushAsync(token).ConfigureAwait(false);
-                expected = hash.GetHashAndReset();
+                expected = Convert.ToHexString(hash.GetHashAndReset());
             }
-            AssertSourceUnchanged(entry);
-            var actual = await HashAsync(temporary, token).ConfigureAwait(false);
-            if (!expected.AsSpan().SequenceEqual(actual)) throw new IOException($"Checksum mismatch: {entry.RelativePath}");
-            File.SetLastWriteTimeUtc(temporary, entry.Modified);
+
+            CheckSource(file);
+            if (await HashAsync(temporary, token).ConfigureAwait(false) != expected)
+                throw new IOException($"Temporary destination checksum mismatch: {file.RelativePath}");
+            File.SetLastWriteTimeUtc(temporary, file.ModifiedUtc);
+            CheckAncestors(file.DestinationPath);
             token.ThrowIfCancellationRequested();
-            File.Move(temporary, entry.Destination, overwrite: false);
+            if (file.Disposition == FileDisposition.Replace)
+            {
+                if (await HashAsync(file.DestinationPath, token).ConfigureAwait(false) != file.DestinationHash)
+                    throw new IOException($"Destination changed after replacement approval: {file.RelativePath}");
+                // Keep the replaced object until its approved identity and the new data are verified.
+                File.Replace(temporary, file.DestinationPath, backup);
+                replaced = true;
+            }
+            else File.Move(temporary, file.DestinationPath, overwrite: false);
             created = false;
+
+            if (replaced && await HashAsync(backup, token).ConfigureAwait(false) != file.DestinationHash)
+                throw new IOException($"A concurrent replacement changed the destination. Previous data was retained at {backup}.");
+            if (await HashAsync(file.DestinationPath, token).ConfigureAwait(false) != expected)
+                throw new IOException($"Final destination checksum mismatch: {file.RelativePath}");
+            if (replaced) File.Delete(backup);
+            return Receipt(file, expected);
+        }
+        catch (Exception ex) when ((replaced || File.Exists(backup)) &&
+            ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            // On an interrupted replacement the backup is intentionally retained for recovery.
+            throw new IOException($"{ex.Message} Previous destination recovery file: {backup}", ex);
         }
         finally
         {
@@ -195,11 +268,77 @@ public sealed class NativeTransferEngine : ITransferEngine
         }
     }
 
-    private sealed record CopyEntry(string Source, string Destination, string RelativePath, long Length, DateTime Modified);
+    private static VerifiedFile Receipt(PlannedFile file, string sha256) =>
+        new(file.SourcePath, file.DestinationPath, file.Length, file.ModifiedUtc, sha256);
 
-    private sealed class CopyPlan
+    public async Task<CleanupResult> CleanupAsync(MigrationResult result, string confirmation,
+        bool destinationAvailabilityConfirmed, CancellationToken cancellationToken = default)
     {
-        public List<string> Directories { get; } = [];
-        public List<CopyEntry> Files { get; } = [];
+        if (result.Request is not { Action: MigrationAction.MoveAfterVerification } request || result.VerifiedItems is null)
+            throw new InvalidOperationException("A completed, verified move-intent migration is required for cleanup.");
+        if (confirmation != "DELETE" || !destinationAvailabilityConfirmed)
+            throw new InvalidOperationException("Confirm destination availability, including cloud upload where applicable, and type DELETE.");
+
+        var source = Normalize(request.SourcePath);
+        var destination = Normalize(request.DestinationPath);
+        var deleted = 0;
+        var absent = 0;
+        var issues = new List<PlanIssue>();
+        foreach (var item in result.VerifiedItems)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var sourcePath = Normalize(item.SourcePath);
+                var destinationPath = Normalize(item.DestinationPath);
+                if ((!Equal(sourcePath, source) && !IsWithin(sourcePath, source)) ||
+                    !IsWithin(destinationPath, destination) || Equal(sourcePath, destinationPath))
+                    throw new IOException("Receipt is outside the confirmed migration scope.");
+                CheckAncestors(sourcePath);
+                CheckAncestors(destinationPath);
+                if (!TryAttributes(sourcePath).HasValue) { absent++; continue; }
+                var file = new PlannedFile(Path.GetFileName(sourcePath), sourcePath, destinationPath,
+                    item.Length, item.SourceModifiedUtc, FileDisposition.Identical);
+                CheckSource(file);
+                if (await HashAsync(sourcePath, cancellationToken).ConfigureAwait(false) != item.Sha256 ||
+                    await HashAsync(destinationPath, cancellationToken).ConfigureAwait(false) != item.Sha256)
+                    throw new IOException("Source or destination no longer matches the verified receipt.");
+                await RemoveVerifiedSourceAsync(item, cancellationToken).ConfigureAwait(false);
+                deleted++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+            {
+                issues.Add(new PlanIssue(item.SourcePath, ex.Message));
+            }
+        }
+        return new CleanupResult(deleted, absent, issues);
+    }
+
+    private static async Task RemoveVerifiedSourceAsync(VerifiedFile item, CancellationToken token)
+    {
+        var source = item.SourcePath;
+        var quarantine = Path.Combine(Path.GetDirectoryName(source)!, $".drivemover-{Guid.NewGuid():N}.cleanup");
+        token.ThrowIfCancellationRequested();
+        CheckAncestors(source);
+        File.Move(source, quarantine, overwrite: false);
+        try
+        {
+            // The rename is same-directory and recoverable. Recheck the actual moved file before deletion.
+            if (await HashAsync(quarantine, token).ConfigureAwait(false) != item.Sha256 ||
+                await HashAsync(item.DestinationPath, token).ConfigureAwait(false) != item.Sha256)
+                throw new IOException("The source or destination changed during cleanup.");
+            token.ThrowIfCancellationRequested();
+            File.Delete(quarantine);
+        }
+        catch
+        {
+            if (File.Exists(quarantine))
+            {
+                if (TryAttributes(source).HasValue)
+                    throw new IOException($"Original data was retained at {quarantine}; the source name is now occupied.");
+                File.Move(quarantine, source, overwrite: false);
+            }
+            throw;
+        }
     }
 }

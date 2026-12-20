@@ -1,36 +1,77 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="DriveMover.Desktop.MigrationDialog"
-        Title="Create a migration" Width="700" Height="520" CanResize="False"
+        Title="Create a migration" Width="1120" Height="760" MinWidth="820" MinHeight="560"
         WindowStartupLocation="CenterOwner">
-  <StackPanel Margin="24" Spacing="16">
-    <TextBlock Text="Create a migration" FontSize="26" />
-    <TextBlock Classes="muted" Text="Copy files between local folders or mounted cloud drives." TextWrapping="Wrap" />
-    <TextBlock Text="Source" />
-    <Grid ColumnDefinitions="*,110,90" ColumnSpacing="8">
-      <TextBox x:Name="SourceBox" PlaceholderText="Source folder or file" />
-      <Button Grid.Column="1" Classes="outline" Content="Folder" Click="BrowseSourceClick" />
-      <Button Grid.Column="2" Classes="outline" Content="File" Click="BrowseFileClick" />
-    </Grid>
-    <TextBlock Text="Destination folder" />
-    <Grid ColumnDefinitions="*,110" ColumnSpacing="8">
-      <TextBox x:Name="DestinationBox" PlaceholderText="Existing destination folder" />
-      <Button Grid.Column="1" Classes="outline" Content="Browse" Click="BrowseDestinationClick" />
-    </Grid>
-    <Grid ColumnDefinitions="*,*" ColumnSpacing="14">
-      <StackPanel Spacing="4"><TextBlock Text="Transfer engine" /><ComboBox x:Name="EngineBox" HorizontalAlignment="Stretch" /></StackPanel>
-      <StackPanel Grid.Column="1" Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><ComboBox x:Name="BufferBox" HorizontalAlignment="Stretch" /></StackPanel>
-    </Grid>
-    <Border Background="{StaticResource SidebarBrush}" CornerRadius="8" Padding="10">
-      <StackPanel Spacing="4">
-        <CheckBox x:Name="ZeroBox" Content="Zero Local File Copies" />
-        <TextBlock Classes="caption" Text="Requires a configured direct-cloud engine. Mounted clients may cache files." TextWrapping="Wrap" />
+  <Grid Margin="24" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="16">
+    <Grid ColumnDefinitions="*,Auto">
+      <StackPanel Spacing="6">
+        <TextBlock Text="Create a migration" FontSize="28"/>
+        <TextBlock Classes="muted" Text="Configure the route and review a dry-run plan before starting." TextWrapping="Wrap"/>
       </StackPanel>
-    </Border>
-    <TextBlock x:Name="ErrorText" Foreground="#B42318" FontSize="12" TextWrapping="Wrap" />
-    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">
-      <Button Classes="outline" Content="Cancel" Click="CancelClick" Width="100" />
-      <Button Classes="primary" Content="Start verified copy" Click="StartClick" Width="220" />
-    </StackPanel>
-  </StackPanel>
+      <TextBlock Grid.Column="1" Classes="caption" Text="Source files preserved by default"/>
+    </Grid>
+    <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="14">
+      <Border Classes="card" Padding="18">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="ConfigPanel" Spacing="12">
+            <TextBlock Classes="section" Text="Source and destination"/>
+            <TextBlock Text="Source file or folder"/>
+            <Grid ColumnDefinitions="*,80,72" ColumnSpacing="6">
+              <TextBox x:Name="SourceBox" PlaceholderText="Existing source path"/>
+              <Button Grid.Column="1" Classes="outline" Content="Folder" Click="BrowseSourceClick"/>
+              <Button Grid.Column="2" Classes="outline" Content="File" Click="BrowseFileClick"/>
+            </Grid>
+            <TextBlock x:Name="SelectionText" Classes="caption" TextWrapping="Wrap"/>
+            <TextBlock Text="Destination folder"/>
+            <Grid ColumnDefinitions="*,90" ColumnSpacing="6">
+              <TextBox x:Name="DestinationBox" PlaceholderText="Existing destination folder"/>
+              <Button Grid.Column="1" Classes="outline" Content="Browse" Click="BrowseDestinationClick"/>
+            </Grid>
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+              <StackPanel Spacing="5"><TextBlock Text="Transfer engine"/><ComboBox x:Name="EngineBox" HorizontalAlignment="Stretch"/></StackPanel>
+              <StackPanel Grid.Column="1" Spacing="5"><TextBlock Text="Operation"/><ComboBox x:Name="ActionBox" HorizontalAlignment="Stretch"/></StackPanel>
+            </Grid>
+            <Border Background="{StaticResource SidebarBrush}" CornerRadius="8" Padding="10">
+              <StackPanel Spacing="5">
+                <CheckBox x:Name="ZeroBox" Content="Zero Local File Copies"/>
+                <TextBlock Classes="caption" Text="Direct cloud required. Native and mounted paths may cache data locally." TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
+            <Grid ColumnDefinitions="*,*,*" ColumnSpacing="8">
+              <StackPanel Spacing="5"><TextBlock Text="Buffer (MiB)"/><ComboBox x:Name="BufferBox" HorizontalAlignment="Stretch"/></StackPanel>
+              <StackPanel Grid.Column="1" Spacing="5"><TextBlock Text="Parallel files"/><ComboBox x:Name="ParallelBox" HorizontalAlignment="Stretch"/></StackPanel>
+              <StackPanel Grid.Column="2" Spacing="5"><TextBlock Text="Budget (MiB)"/><ComboBox x:Name="BudgetBox" HorizontalAlignment="Stretch"/></StackPanel>
+            </Grid>
+            <TextBlock Text="Existing destination files"/>
+            <ComboBox x:Name="ConflictBox" HorizontalAlignment="Stretch"/>
+            <TextBlock Classes="section" Text="File filters"/>
+            <TextBox x:Name="IncludeBox" PlaceholderText="Include globs, separated by ; (optional)"/>
+            <TextBox x:Name="ExcludeBox" PlaceholderText="Exclude globs, separated by ; (optional)"/>
+            <TextBox x:Name="ExtensionsBox" PlaceholderText="Extensions: jpg;pdf (optional)"/>
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+              <TextBox x:Name="MinBox" PlaceholderText="Min size in bytes"/>
+              <TextBox Grid.Column="1" x:Name="MaxBox" PlaceholderText="Max size in bytes"/>
+            </Grid>
+          </StackPanel>
+        </ScrollViewer>
+      </Border>
+      <Border Grid.Column="1" Classes="card" Padding="18">
+        <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="12">
+          <TextBlock Classes="section" Text="Preflight and migration plan"/>
+          <TextBlock Grid.Row="1" x:Name="PlanSummary" Text="Run a dry run to inspect files, capacity, conflicts and effective memory limits." TextWrapping="Wrap"/>
+          <TextBlock Grid.Row="2" x:Name="PlanIssues" Classes="caption" TextWrapping="Wrap"/>
+          <ListBox Grid.Row="3" x:Name="PlanEntries" FontSize="12" ScrollViewer.HorizontalScrollBarVisibility="Auto"/>
+          <CheckBox Grid.Row="4" x:Name="ApproveReplacementBox" Content="I approve replacing the listed different destination files." IsVisible="False" />
+        </Grid>
+      </Border>
+    </Grid>
+    <TextBlock Grid.Row="2" x:Name="ErrorText" Foreground="{StaticResource WarningTextBrush}" FontSize="13" TextWrapping="Wrap"/>
+    <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="10">
+      <TextBlock Classes="caption" Text="Dry run does not create destination files. Move intent requires a separate cleanup confirmation." TextWrapping="Wrap"/>
+      <Button Grid.Column="1" Classes="outline" Content="Cancel" Click="CancelClick" Width="100"/>
+      <Button Grid.Column="2" x:Name="PlanButton" Classes="outline" Content="Review plan" Click="PlanClick" Width="160"/>
+      <Button Grid.Column="3" x:Name="StartButton" Classes="primary" Content="Start verified copy" Click="StartClick" Width="210" IsEnabled="False"/>
+    </Grid>
+  </Grid>
 </Window>

@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:DriveMover.Desktop"
         x:Class="DriveMover.Desktop.MainWindow"
         Title="DriveMover" Width="1440" Height="900" MinWidth="1024" MinHeight="720"
         WindowDecorations="None">
@@ -46,7 +47,7 @@
                       </Border>
                       <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
                         <TextBlock Text="{Binding Name}" FontSize="13" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Classes="caption" FontSize="10" Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="caption" Text="{Binding ShortSubtitle}" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
                     </Grid>
                   </Border>
@@ -104,7 +105,7 @@
                 <StackPanel Spacing="12">
                   <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Classes="section" Text="Active migration" />
-                    <Border Grid.Column="1" Background="{StaticResource SidebarBrush}" CornerRadius="14" Padding="12,6" MinWidth="104">
+                    <Border Grid.Column="1" Classes="status" Classes.failed="{Binding CurrentFailed}">
                       <TextBlock Text="{Binding MigrationStatus}" FontSize="12" HorizontalAlignment="Center" />
                     </Border>
                   </Grid>
@@ -160,7 +161,7 @@
                     <TextBlock Classes="section" Text="Connections" />
                     <TextBlock Grid.Column="1" Text="{Binding ConnectionsSummary}" Foreground="{StaticResource GreenTextBrush}" FontSize="12" />
                   </Grid>
-                  <ItemsControl ItemsSource="{Binding Drives}" MaxHeight="150">
+                  <ItemsControl ItemsSource="{Binding DashboardDrives}">
                     <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="10" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
@@ -171,7 +172,7 @@
                             </Border>
                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
                               <TextBlock Text="{Binding Name}" FontSize="15" TextTrimming="CharacterEllipsis" />
-                              <TextBlock Text="{Binding Subtitle}" Classes="caption" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding ShortSubtitle}" Classes="caption" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                           </Grid>
                         </Border>
@@ -211,7 +212,7 @@
                           <TextBlock Grid.Column="1" Text="{Binding Engine}" FontSize="12" TextTrimming="CharacterEllipsis" />
                           <TextBlock Grid.Column="2" Text="{Binding Amount}" FontSize="12" TextTrimming="CharacterEllipsis" />
                           <TextBlock Grid.Column="3" Text="{Binding Speed}" FontSize="12" TextTrimming="CharacterEllipsis" />
-                          <TextBlock Grid.Column="4" Text="{Binding Status}" Foreground="{StaticResource GreenTextBrush}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="4" Text="{Binding Status}" Classes="status-label" Classes.failed="{Binding IsFailed}" TextTrimming="CharacterEllipsis" />
                           <Button Grid.Column="5" Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" HorizontalAlignment="Left" />
                         </Grid>
                       </Border>
@@ -267,24 +268,15 @@
             <Grid ColumnDefinitions="*,Auto">
               <StackPanel Spacing="8">
                 <TextBlock Text="File explorer" FontSize="32" />
-                <TextBlock Classes="muted" Text="{Binding ExplorerPath}" TextWrapping="Wrap" />
+                <TextBlock Classes="muted" Text="Browse two endpoints, select source entries, then review the copy." TextWrapping="Wrap" />
               </StackPanel>
-              <Button Grid.Column="1" Classes="primary" Content="Choose folder" Click="ChooseExplorerFolderClick" IsEnabled="{Binding !Preview}" />
+              <Button Grid.Column="1" Classes="primary" Content="Review selected copy" Click="ReviewSelectionClick" IsEnabled="{Binding CanReviewSelection}" />
             </Grid>
-            <Border Classes="card" Padding="16">
-              <ItemsControl ItemsSource="{Binding ExplorerEntries}">
-                <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate>
-                    <Grid ColumnDefinitions="*,120,120" MinHeight="36">
-                      <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
-                      <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Kind}" />
-                      <TextBlock Grid.Column="2" Text="{Binding Size}" />
-                    </Grid>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </Border>
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+              <local:ExplorerPane DataContext="{Binding SourceExplorer}" />
+              <local:ExplorerPane Grid.Column="1" DataContext="{Binding DestinationExplorer}" />
+            </Grid>
+            <TextBlock Classes="caption" Text="Only visible filesystem entries are available. Online-only placeholders and links are blocked." TextWrapping="Wrap"/>
           </StackPanel>
 
           <StackPanel IsVisible="{Binding ShowSettings}" Spacing="16">
@@ -300,6 +292,14 @@
                 <Grid ColumnDefinitions="*,220">
                   <StackPanel Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><TextBlock Classes="caption" Text="Reusable memory per transfer." /></StackPanel>
                   <ComboBox Grid.Column="1" ItemsSource="{Binding BufferChoices}" SelectedItem="{Binding DefaultBufferMiB, Mode=TwoWay}" />
+                </Grid>
+                <Grid ColumnDefinitions="*,220">
+                  <StackPanel Spacing="4"><TextBlock Text="Parallel files"/><TextBlock Classes="caption" Text="Workers are limited by the payload RAM budget."/></StackPanel>
+                  <ComboBox Grid.Column="1" ItemsSource="{Binding ParallelChoices}" SelectedItem="{Binding DefaultParallelTransfers, Mode=TwoWay}"/>
+                </Grid>
+                <Grid ColumnDefinitions="*,220">
+                  <StackPanel Spacing="4"><TextBlock Text="Total payload RAM budget (MiB)"/><TextBlock Classes="caption" Text="The budget covers transfer buffers. Other process memory is separate."/></StackPanel>
+                  <ComboBox Grid.Column="1" ItemsSource="{Binding BudgetChoices}" SelectedItem="{Binding DefaultMemoryBudgetMiB, Mode=TwoWay}"/>
                 </Grid>
                 <CheckBox Content="Zero Local File Copies" IsChecked="{Binding DefaultZeroCopies, Mode=TwoWay}" />
                 <TextBlock Classes="muted" Text="Direct-cloud streaming is planned. The native engine will refuse a zero-copy request." TextWrapping="Wrap" />

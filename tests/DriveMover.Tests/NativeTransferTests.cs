@@ -41,6 +41,7 @@ public sealed class NativeTransferTests : IDisposable
 
         var result = await _engine.CopyAsync(new MigrationRequest(source, destination, 1));
         Assert.Equal(1, result.FilesVerified);
+        Assert.Equal(0, result.BytesCopied);
         Assert.Equal("same", await File.ReadAllTextAsync(Path.Combine(destination, "original.txt")));
     }
 

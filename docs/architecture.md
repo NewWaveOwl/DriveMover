@@ -16,11 +16,11 @@ flowchart TD
 ## Present implementation
 
 - **Domain** defines requests, endpoints, transfer state, and verification outcomes.
-- **Application** defines storage discovery and engine contracts, and selects a compatible engine.
-- **Infrastructure** discovers known mounted drives and local folders without reading cloud credentials.
-- **Engines.Native** copies visible filesystem entries, preserves source data, and verifies SHA-256 content before publishing the destination file.
-- **Desktop** implements the Command Center with the Guided Migration light palette, connection discovery, migration dialog, session progress, and a simple folder inspector.
-- **CLI** exposes discovery and native copy.
+- **Application** defines storage discovery, engine selection, reviewed migration plan contracts and shared resource budget validation.
+- **Infrastructure** discovers known mounted drives and local folders using provider folder paths and visible filesystem metadata. The explorer uses cancellable directory enumeration, selection estimates and controlled folder creation.
+- **Engines.Native** plans and validates recursive selections, filters and collisions, and executes reviewed plans with bounded workers. Copies verify SHA-256 both before and after publication. Identical content is verified and skipped, and replacement requires approval bound to the destination hash.
+- **Desktop** implements the Command Center with the Guided Migration light palette, dual-pane explorer, configurable migration setup, preflight review, session progress, pause/retry and guarded optional cleanup.
+- **CLI** exposes discovery, dry-run planning and native copy using the same engine and resource validation.
 
 ## Planned worker and direct cloud
 
@@ -28,6 +28,8 @@ The worker will own durable jobs, SQLite metadata, a per-user authenticated loca
 
 Engine preference is Automatic, Native or Rclone. The zero-local-file-copy setting excludes mounted filesystem routes. Direct streaming can avoid application-level file staging; the application cannot promise that OS-managed memory paging will never write to physical disk. Unsupported routes fail explicitly.
 
-A move operation will be a separate cleanup workflow following successful destination verification and explicit source-removal approval. Native mounted-path verification establishes local file equality, not provider-side upload completion.
+Move intent creates a regular verified copy and an in-memory set of receipt paths and SHA-256 hashes. Source cleanup is separate and requires explicit destination availability confirmation and typed approval. It rechecks both paths and hashes, renames each source file to an owned same-directory recovery name, rechecks the moved file and destination, then removes that file. On failed validation it attempts to restore the original name. Only verified files are eligible; no source directory is recursively deleted. Interrupted cleanup recovery names are retained when restoring the original would overwrite existing data.
+
+Preflight uses filesystem-reported capacity where available. Dry runs do not mutate destination data. A real transfer probes write access before copying; nested permissions and races can still cause a reported failure. Source and destination paths are checked for overlap and unsupported filesystem aliases. Provider-side quota, synchronization state, ACLs, extended attributes and hard-link relationships are outside native verification. The native adapter preserves file contents, relative layout, empty folders, and file last-write timestamps. It reports unsupported placeholders, links and inaccessible entries instead of silently copying or hydrating them.
 
 See the [project board](https://github.com/users/NewWaveOwl/projects/6) for the phased implementation backlog.

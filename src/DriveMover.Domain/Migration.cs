@@ -2,18 +2,61 @@ namespace DriveMover.Domain;
 
 public enum EnginePreference { Automatic, Native, Rclone }
 public enum MigrationPhase { Scanning, Copying, Verifying, Completed, Paused, Failed }
+public enum MigrationAction { Copy, MoveAfterVerification }
+public enum ConflictPolicy { VerifyOrFail, KeepBoth, ReplaceApproved }
+public enum FileDisposition { Copy, Identical, Rename, Replace, Conflict }
 
 public sealed record StorageEndpoint(string Name, string Path, string Provider, string Initials, bool IsMountedCloud)
 {
-    public string ConnectionDescription => IsMountedCloud ? "Detected · mounted drive" : "Local folder";
+    public string ConnectionDescription => IsMountedCloud ? "Mounted · visible files only" : "Local folder";
 }
+
+public sealed record MigrationFilter(
+    string Include = "",
+    string Exclude = "",
+    string Extensions = "",
+    long? MinimumBytes = null,
+    long? MaximumBytes = null);
 
 public sealed record MigrationRequest(
     string SourcePath,
     string DestinationPath,
     int BufferMiB = 64,
     bool ZeroLocalFileCopies = false,
-    EnginePreference Engine = EnginePreference.Automatic);
+    EnginePreference Engine = EnginePreference.Automatic,
+    MigrationAction Action = MigrationAction.Copy,
+    ConflictPolicy ConflictPolicy = ConflictPolicy.VerifyOrFail,
+    MigrationFilter? Filter = null,
+    int ParallelTransfers = 1,
+    int MemoryBudgetMiB = 256,
+    IReadOnlyList<string>? SelectedRelativePaths = null);
+
+public sealed record PlannedFile(
+    string RelativePath,
+    string SourcePath,
+    string DestinationPath,
+    long Length,
+    DateTime ModifiedUtc,
+    FileDisposition Disposition,
+    string? DestinationHash = null);
+
+public sealed record PlanIssue(string Path, string Message, bool IsBlocking = true);
+
+public sealed record MigrationPlan(
+    MigrationRequest Request,
+    IReadOnlyList<PlannedFile> Files,
+    IReadOnlyList<string> DestinationDirectories,
+    IReadOnlyList<PlanIssue> Issues,
+    int SkippedEntries,
+    long? AvailableBytes,
+    int EffectiveParallelTransfers)
+{
+    public long TotalBytes => Files.Sum(file => file.Length);
+    public long TransferBytes => Files.Where(file => file.Disposition != FileDisposition.Identical).Sum(file => file.Length);
+    public int IdenticalFiles => Files.Count(file => file.Disposition == FileDisposition.Identical);
+    public int Conflicts => Files.Count(file => file.Disposition == FileDisposition.Conflict);
+    public bool CanStart => Issues.All(issue => !issue.IsBlocking) && Conflicts == 0;
+}
 
 public sealed record MigrationProgress(
     MigrationPhase Phase,
@@ -21,11 +64,18 @@ public sealed record MigrationProgress(
     long TransferredBytes,
     int TotalFiles,
     int VerifiedFiles,
-    string? CurrentFile = null)
+    string? CurrentFile = null,
+    long? ActualBytesCopied = null)
 {
     public double Percent => TotalBytes == 0
         ? (Phase == MigrationPhase.Completed ? 100 : 0)
         : Math.Clamp(100d * TransferredBytes / TotalBytes, 0, 100);
 }
 
-public sealed record MigrationResult(int FilesVerified, long BytesVerified);
+public sealed record VerifiedFile(string SourcePath, string DestinationPath, long Length,
+    DateTime SourceModifiedUtc, string Sha256);
+
+public sealed record MigrationResult(int FilesVerified, long BytesVerified,
+    MigrationRequest? Request = null, IReadOnlyList<VerifiedFile>? VerifiedItems = null, long? BytesCopied = null);
+
+public sealed record CleanupResult(int DeletedFiles, int AlreadyAbsentFiles, IReadOnlyList<PlanIssue> Issues);
