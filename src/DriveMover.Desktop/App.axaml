@@ -11,6 +11,7 @@
     <SolidColorBrush x:Key="InkBrush" Color="#14151B" />
     <SolidColorBrush x:Key="MutedBrush" Color="#575A52" />
     <SolidColorBrush x:Key="StrokeBrush" Color="#D7D9CD" />
+    <SolidColorBrush x:Key="ControlBorderBrush" Color="#818578" />
     <SolidColorBrush x:Key="PurpleBrush" Color="#8304FD" />
     <SolidColorBrush x:Key="BlueBrush" Color="#1B8FEF" />
     <SolidColorBrush x:Key="LimeBrush" Color="#C3F531" />
@@ -18,6 +19,8 @@
     <SolidColorBrush x:Key="BlueTintBrush" Color="#DCEEFF" />
     <SolidColorBrush x:Key="BlueTextBrush" Color="#125C9B" />
     <SolidColorBrush x:Key="GreenTextBrush" Color="#38551C" />
+    <SolidColorBrush x:Key="WarningTextBrush" Color="#B42318" />
+    <SolidColorBrush x:Key="WarningSurfaceBrush" Color="#FFE3D9" />
   </Application.Resources>
   <Application.Styles>
     <FluentTheme />
@@ -36,7 +39,7 @@
       <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
     </Style>
     <Style Selector="TextBlock.caption">
-      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontSize" Value="12" />
       <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
     </Style>
     <Style Selector="TextBlock.section">
@@ -71,7 +74,7 @@
     </Style>
     <Style Selector="Button.outline">
       <Setter Property="Background" Value="Transparent" />
-      <Setter Property="BorderBrush" Value="{StaticResource StrokeBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
     </Style>
@@ -120,13 +123,50 @@
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="9" />
     </Style>
+    <Style Selector="Border.status">
+      <Setter Property="Background" Value="{StaticResource SidebarBrush}" />
+      <Setter Property="CornerRadius" Value="14" />
+      <Setter Property="Padding" Value="12,6" />
+      <Setter Property="MinWidth" Value="104" />
+    </Style>
+    <Style Selector="Border.status.failed">
+      <Setter Property="Background" Value="{StaticResource WarningSurfaceBrush}" />
+    </Style>
+    <Style Selector="TextBlock.status-label">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource GreenTextBrush}" />
+    </Style>
+    <Style Selector="TextBlock.status-label.failed">
+      <Setter Property="Foreground" Value="{StaticResource WarningTextBrush}" />
+    </Style>
     <Style Selector="TextBox">
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
       <Setter Property="FontSize" Value="13" />
+      <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
     </Style>
     <Style Selector="ComboBox">
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
       <Setter Property="FontSize" Value="13" />
+      <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
+    </Style>
+    <Style Selector="CheckBox">
+      <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="Button:focus-visible /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="Button.primary:focus-visible /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource InkBrush}" />
+    </Style>
+    <Style Selector="TextBox:focus-visible">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="ComboBox:focus-visible">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
     </Style>
     <Style Selector="ProgressBar.migration">
       <Setter Property="Height" Value="10" />

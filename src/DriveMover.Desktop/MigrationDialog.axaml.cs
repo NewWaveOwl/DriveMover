@@ -1,22 +1,68 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
+using DriveMover.Application;
 using DriveMover.Domain;
+using DriveMover.Engines.Native;
 
 namespace DriveMover.Desktop;
 
 public partial class MigrationDialog : Window
 {
-    public MigrationDialog() : this(64, EnginePreference.Automatic, false) { }
+    private readonly MigrationRouter _router;
+    private readonly MigrationRequest? _seed;
+    private MigrationPlan? _plan;
+    private CancellationTokenSource? _planningCancellation;
 
-    public MigrationDialog(int buffer, EnginePreference engine, bool zero)
+    public MigrationDialog() : this(new MigrationRouter([new NativeTransferEngine()]), null) { }
+
+    public MigrationDialog(MigrationRouter router, MigrationRequest? defaults)
     {
+        _router = router;
+        _seed = defaults;
         InitializeComponent();
         EngineBox.ItemsSource = Enum.GetValues<EnginePreference>();
-        EngineBox.SelectedItem = engine;
+        EngineBox.SelectedItem = defaults?.Engine ?? EnginePreference.Automatic;
         BufferBox.ItemsSource = new[] { 16, 32, 64, 128, 256 };
-        BufferBox.SelectedItem = buffer;
-        ZeroBox.IsChecked = zero;
+        BufferBox.SelectedItem = defaults?.BufferMiB ?? 64;
+        ParallelBox.ItemsSource = new[] { 1, 2, 4, 8, 16 };
+        ParallelBox.SelectedItem = defaults?.ParallelTransfers ?? 1;
+        BudgetBox.ItemsSource = new[] { 64, 128, 256, 512, 1024, 2048, 4096 };
+        BudgetBox.SelectedItem = defaults?.MemoryBudgetMiB ?? 256;
+        ActionBox.ItemsSource = new[] { "Copy and verify", "Move intent (separate cleanup)" };
+        ActionBox.SelectedIndex = defaults?.Action == MigrationAction.MoveAfterVerification ? 1 : 0;
+        ConflictBox.ItemsSource = new[] { "Verify identical; stop on differences", "Keep both (rename copy)", "Replace different files after review" };
+        ConflictBox.SelectedIndex = (int)(defaults?.ConflictPolicy ?? ConflictPolicy.VerifyOrFail);
+        ZeroBox.IsChecked = defaults?.ZeroLocalFileCopies ?? false;
+        SourceBox.Text = defaults?.SourcePath;
+        DestinationBox.Text = defaults?.DestinationPath;
+        IncludeBox.Text = defaults?.Filter?.Include;
+        ExcludeBox.Text = defaults?.Filter?.Exclude;
+        ExtensionsBox.Text = defaults?.Filter?.Extensions;
+        MinBox.Text = defaults?.Filter?.MinimumBytes?.ToString();
+        MaxBox.Text = defaults?.Filter?.MaximumBytes?.ToString();
+        SelectionText.Text = defaults?.SelectedRelativePaths is { Count: > 0 } selection
+            ? $"Explorer selection: {selection.Count}. Changing the source clears the selection."
+            : "All eligible files under the chosen source.";
+        foreach (var box in new[] { SourceBox, DestinationBox, IncludeBox, ExcludeBox, ExtensionsBox, MinBox, MaxBox })
+            box.TextChanged += (_, _) => InvalidatePlan();
+        foreach (var box in new[] { EngineBox, BufferBox, ParallelBox, BudgetBox, ActionBox, ConflictBox })
+            box.SelectionChanged += (_, _) => InvalidatePlan();
+        ZeroBox.IsCheckedChanged += (_, _) => InvalidatePlan();
+        ApproveReplacementBox.IsCheckedChanged += (_, _) => UpdateStartAvailability();
+        Closing += (_, _) => _planningCancellation?.Cancel();
+    }
+
+    private void InvalidatePlan()
+    {
+        _plan = null;
+        StartButton.IsEnabled = false;
+        ApproveReplacementBox.IsVisible = false;
+        ApproveReplacementBox.IsChecked = false;
+        PlanSummary.Text = "Settings changed. Review a new plan before starting.";
+        PlanIssues.Text = "";
+        PlanEntries.ItemsSource = null;
+        ErrorText.Text = "";
     }
 
     private async Task<string?> FolderAsync(string title)
@@ -30,46 +76,109 @@ public partial class MigrationDialog : Window
 
     private async void BrowseSourceClick(object? sender, RoutedEventArgs e)
     {
-        var path = await FolderAsync("Choose source folder");
-        if (path is not null) SourceBox.Text = path;
+        if (await FolderAsync("Choose source folder") is { } path) SourceBox.Text = path;
     }
 
     private async void BrowseFileClick(object? sender, RoutedEventArgs e)
     {
-        var results = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { Title = "Choose source file", AllowMultiple = false });
+        var results = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Choose source file", AllowMultiple = false
+        });
         if (results.Count > 0) SourceBox.Text = results[0].TryGetLocalPath();
     }
 
     private async void BrowseDestinationClick(object? sender, RoutedEventArgs e)
     {
-        var path = await FolderAsync("Choose existing destination folder");
-        if (path is not null) DestinationBox.Text = path;
+        if (await FolderAsync("Choose existing destination folder") is { } path) DestinationBox.Text = path;
     }
 
-    private void CancelClick(object? sender, RoutedEventArgs e) => Close(null);
+    private static long? OptionalSize(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (!long.TryParse(text, out var value) || value < 0) throw new ArgumentException("Use non-negative whole bytes for file-size filters.");
+        return value;
+    }
 
-    private void StartClick(object? sender, RoutedEventArgs e)
+    private MigrationRequest ReadRequest()
     {
         var source = SourceBox.Text?.Trim();
         var destination = DestinationBox.Text?.Trim();
-        if (string.IsNullOrWhiteSpace(source) || (!Directory.Exists(source) && !File.Exists(source)))
+        ArgumentException.ThrowIfNullOrWhiteSpace(source);
+        ArgumentException.ThrowIfNullOrWhiteSpace(destination);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var selection = _seed?.SelectedRelativePaths;
+        if (selection is not { Count: > 0 } || string.IsNullOrWhiteSpace(_seed?.SourcePath) ||
+            !string.Equals(Path.GetFullPath(source), Path.GetFullPath(_seed.SourcePath), comparison))
+            selection = null;
+        SelectionText.Text = selection is { Count: > 0 } ? $"Explorer selection: {selection.Count}." : "All eligible files under the chosen source.";
+        return new MigrationRequest(source, destination,
+            BufferBox.SelectedItem is int buffer ? buffer : 64,
+            ZeroBox.IsChecked == true,
+            EngineBox.SelectedItem is EnginePreference engine ? engine : EnginePreference.Automatic,
+            ActionBox.SelectedIndex == 1 ? MigrationAction.MoveAfterVerification : MigrationAction.Copy,
+            ConflictBox.SelectedIndex switch { 1 => ConflictPolicy.KeepBoth, 2 => ConflictPolicy.ReplaceApproved, _ => ConflictPolicy.VerifyOrFail },
+            new MigrationFilter(IncludeBox.Text ?? "", ExcludeBox.Text ?? "", ExtensionsBox.Text ?? "",
+                OptionalSize(MinBox.Text), OptionalSize(MaxBox.Text)),
+            ParallelBox.SelectedItem is int parallel ? parallel : 1,
+            BudgetBox.SelectedItem is int budget ? budget : 256, selection);
+    }
+
+    private async void PlanClick(object? sender, RoutedEventArgs e)
+    {
+        if (_planningCancellation is not null) return;
+        InvalidatePlan();
+        using var cancellation = new CancellationTokenSource();
+        _planningCancellation = cancellation;
+        ConfigPanel.IsEnabled = false;
+        PlanButton.IsEnabled = false;
+        PlanSummary.Text = "Scanning the selection and checking conflicts…";
+        try
         {
-            ErrorText.Text = "Choose an existing source file or folder.";
-            return;
+            var request = ReadRequest();
+            var plan = await _router.PlanAsync(request, cancellation.Token);
+            _plan = plan;
+            var replacements = plan.Files.Count(file => file.Disposition == FileDisposition.Replace);
+            PlanSummary.Text = $"Selected files: {plan.Files.Count:N0} · {JobViewModel.FormatBytes(plan.TotalBytes)} planned\n" +
+                $"{JobViewModel.FormatBytes(plan.TransferBytes)} to copy · {plan.IdenticalFiles:N0} identical · {plan.SkippedEntries:N0} filtered entries\n" +
+                $"{plan.Conflicts:N0} conflicts · {replacements:N0} replacements · " +
+                $"Space: {(plan.AvailableBytes.HasValue ? JobViewModel.FormatBytes(plan.AvailableBytes.Value) : "Unknown")}\n" +
+                $"Effective workers: {plan.EffectiveParallelTransfers} × {request.BufferMiB} MiB (budget {request.MemoryBudgetMiB} MiB)\n" +
+                (plan.CanStart ? "Ready for review. Write access will be checked at start." : "Blocked. Resolve the listed problems.");
+            PlanIssues.Text = string.Join("\n", plan.Issues.Take(6).Select(issue => $"{(issue.IsBlocking ? "Blocked" : "Note")}: {issue.Message}"));
+            PlanEntries.ItemsSource = plan.Files.Select(file => $"{file.Disposition}: {file.RelativePath} · {JobViewModel.FormatBytes(file.Length)}" +
+                (file.Disposition == FileDisposition.Rename ? $" → {Path.GetFileName(file.DestinationPath)}" : ""))
+                .Concat(plan.Issues.Select(issue => $"{(issue.IsBlocking ? "Blocked" : "Note")}: {issue.Path} — {issue.Message}"))
+                .Concat(plan.DestinationDirectories.Select(path => $"Folder: {Path.GetRelativePath(plan.Request.DestinationPath, path)}")).ToArray();
+            ApproveReplacementBox.IsVisible = replacements > 0;
+            UpdateStartAvailability();
         }
-        if (string.IsNullOrWhiteSpace(destination) || !Directory.Exists(destination))
+        catch (OperationCanceledException) { PlanSummary.Text = "Review cancelled."; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {
-            ErrorText.Text = "Choose an existing destination folder.";
-            return;
+            PlanSummary.Text = "The migration cannot start with this route or configuration.";
+            ErrorText.Text = ex.Message;
         }
-        var engine = EngineBox.SelectedItem is EnginePreference selected ? selected : EnginePreference.Automatic;
-        var zero = ZeroBox.IsChecked == true;
-        if (zero || engine == EnginePreference.Rclone)
+        finally
         {
-            ErrorText.Text = "Direct-cloud/Rclone is planned but is not available in this foundation build. Select Native or Automatic with zero-copy off.";
-            return;
+            _planningCancellation = null;
+            ConfigPanel.IsEnabled = true;
+            PlanButton.IsEnabled = true;
+            UpdateStartAvailability();
         }
-        var buffer = BufferBox.SelectedItem is int selectedBuffer ? selectedBuffer : 64;
-        Close(new MigrationRequest(source, destination, buffer, zero, engine));
+    }
+
+    private void UpdateStartAvailability() => StartButton.IsEnabled = _plan?.CanStart == true &&
+        _planningCancellation is null && (!ApproveReplacementBox.IsVisible || ApproveReplacementBox.IsChecked == true);
+
+    private void CancelClick(object? sender, RoutedEventArgs e)
+    {
+        _planningCancellation?.Cancel();
+        Close(null);
+    }
+
+    private void StartClick(object? sender, RoutedEventArgs e)
+    {
+        if (StartButton.IsEnabled && _plan is { CanStart: true } plan) Close(plan);
     }
 }

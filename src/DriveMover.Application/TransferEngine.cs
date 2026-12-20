@@ -10,6 +10,9 @@ public interface ITransferEngine
         MigrationRequest request,
         IProgress<MigrationProgress>? progress = null,
         CancellationToken cancellationToken = default);
+    Task<MigrationPlan> PlanAsync(MigrationRequest request, CancellationToken cancellationToken = default);
+    Task<MigrationResult> ExecutePlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default);
 }
 
 public interface IStorageDiscovery
@@ -23,8 +26,7 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
 
     public ITransferEngine Select(MigrationRequest request)
     {
-        if (request.BufferMiB is < 1 or > 256)
-            throw new ArgumentOutOfRangeException(nameof(request), "Buffer must be between 1 and 256 MiB.");
+        ValidateResources(request);
 
         var requested = request.Engine == EnginePreference.Automatic
             ? (request.ZeroLocalFileCopies ? EnginePreference.Rclone : EnginePreference.Native)
@@ -43,4 +45,22 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
     public Task<MigrationResult> CopyAsync(MigrationRequest request, IProgress<MigrationProgress>? progress = null,
         CancellationToken cancellationToken = default) =>
         Select(request).CopyAsync(request, progress, cancellationToken);
+
+    public Task<MigrationPlan> PlanAsync(MigrationRequest request, CancellationToken cancellationToken = default) =>
+        Select(request).PlanAsync(request, cancellationToken);
+
+    public Task<MigrationResult> ExecutePlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        Select(plan.Request).ExecutePlanAsync(plan, progress, cancellationToken);
+
+    public static int ValidateResources(MigrationRequest request)
+    {
+        if (request.BufferMiB is < 1 or > 256)
+            throw new ArgumentOutOfRangeException(nameof(request), "Buffer must be between 1 and 256 MiB.");
+        if (request.ParallelTransfers is < 1 or > 16)
+            throw new ArgumentOutOfRangeException(nameof(request), "Parallel transfers must be between 1 and 16.");
+        if (request.MemoryBudgetMiB < request.BufferMiB || request.MemoryBudgetMiB > 4096)
+            throw new ArgumentOutOfRangeException(nameof(request), "Memory budget must cover at least one buffer and be at most 4096 MiB.");
+        return Math.Min(request.ParallelTransfers, request.MemoryBudgetMiB / request.BufferMiB);
+    }
 }

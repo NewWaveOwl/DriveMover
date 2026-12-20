@@ -34,6 +34,7 @@ public sealed record DriveCard(StorageEndpoint Endpoint)
     public string Name => Endpoint.Name;
     public string Initials => Endpoint.Initials;
     public string Subtitle => Endpoint.ConnectionDescription;
+    public string ShortSubtitle => Endpoint.IsMountedCloud ? "Mounted drive" : "Local folder";
     public string Path => Endpoint.Path;
     public IBrush Accent => Brush.Parse(Endpoint.Provider switch
     {
@@ -42,8 +43,6 @@ public sealed record DriveCard(StorageEndpoint Endpoint)
     });
 }
 
-public sealed record ExplorerEntry(string Name, string Kind, string Size);
-
 public sealed class JobViewModel(MigrationRequest request, string sourceName, string destinationName) : Bindable
 {
     public MigrationRequest Request { get; } = request;
@@ -51,10 +50,16 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string DestinationName { get; } = destinationName;
     public string MigrationName => $"{SourceName} → {DestinationName}";
     public string Engine => Request.Engine == EnginePreference.Automatic ? "Native" : Request.Engine.ToString();
+    public MigrationPlan? ReviewedPlan { get; init; }
+    public MigrationResult? Result { get; set; }
+    public bool CleanupComplete { get; set; }
+    public bool CanCleanup => !CleanupComplete && Request.Action == MigrationAction.MoveAfterVerification &&
+        Result is { FilesVerified: > 0, VerifiedItems: not null };
 
     public MigrationProgress Progress { get; private set; } = new(MigrationPhase.Scanning, 0, 0, 0, 0);
     public double BytesPerSecond { get; private set; }
     public string Status { get; private set; } = "Queued";
+    public bool IsFailed => Status == "Failed";
     public string? Error { get; private set; }
     public string Amount => $"{FormatBytes(Progress.TransferredBytes)} / {FormatBytes(Progress.TotalBytes)}";
     public string Percent => $"{Progress.Percent:F1}%";
@@ -98,7 +103,8 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
 public sealed class MainViewModel : Bindable
 {
     private readonly IStorageDiscovery _discovery = new LocalStorageDiscovery();
-    private readonly MigrationRouter _router = new([new NativeTransferEngine()]);
+    private readonly NativeTransferEngine _native = new();
+    private readonly MigrationRouter _router;
     private CancellationTokenSource? _transferCancellation;
     private JobViewModel? _current;
     private string _page = "Dashboard";
@@ -107,6 +113,9 @@ public sealed class MainViewModel : Bindable
 
     public MainViewModel()
     {
+        _router = new MigrationRouter([_native]);
+        SourceExplorer.PropertyChanged += (_, _) => Notify(nameof(CanReviewSelection));
+        DestinationExplorer.PropertyChanged += (_, _) => Notify(nameof(CanReviewSelection));
         foreach (var name in new[] { "Dashboard", "Connections", "New migration", "File explorer", "Active transfers", "History", "Settings" })
             Navigation.Add(new NavItem(name) { IsActive = name == _page });
         if (Program.IsPreview) PopulatePreview();
@@ -115,9 +124,14 @@ public sealed class MainViewModel : Bindable
 
     public ObservableCollection<NavItem> Navigation { get; } = [];
     public ObservableCollection<DriveCard> Drives { get; } = [];
+    public IReadOnlyList<DriveCard> DashboardDrives => Drives.Take(2).ToArray();
     public ObservableCollection<JobViewModel> Jobs { get; } = [];
-    public ObservableCollection<ExplorerEntry> ExplorerEntries { get; } = [];
-    public string ExplorerPath { get; private set; } = "Choose a folder to inspect.";
+    public ExplorerPaneViewModel SourceExplorer { get; } = new("Source", false);
+    public ExplorerPaneViewModel DestinationExplorer { get; } = new("Destination", true);
+    public MigrationRouter Router => _router;
+    public bool CanReviewSelection => !Preview && CanStart && SourceExplorer.HasFolder &&
+        DestinationExplorer.HasFolder && !SourceExplorer.IsLoading && !DestinationExplorer.IsLoading &&
+        SourceExplorer.SelectedRelativePaths.Count > 0;
     public bool Preview => Program.IsPreview;
     public string Page => _page;
     public bool ShowDashboard => Page is "Dashboard" or "Active transfers" or "History";
@@ -129,9 +143,13 @@ public sealed class MainViewModel : Bindable
     public string Notice { get => _notice; private set { _notice = value; Notify(); } }
     public string FooterState => Preview ? "Design preview · Sample data" : "Local transfer session";
     public int DefaultBufferMiB { get; set; } = 64;
+    public int DefaultParallelTransfers { get; set; } = 1;
+    public int DefaultMemoryBudgetMiB { get; set; } = 256;
     public bool DefaultZeroCopies { get; set; }
     public EnginePreference DefaultEngine { get; set; } = EnginePreference.Automatic;
     public int[] BufferChoices { get; } = [16, 32, 64, 128, 256];
+    public int[] ParallelChoices { get; } = [1, 2, 4, 8, 16];
+    public int[] BudgetChoices { get; } = [64, 128, 256, 512, 1024, 2048, 4096];
     public EnginePreference[] EngineChoices { get; } = Enum.GetValues<EnginePreference>();
 
     public IReadOnlyList<JobViewModel> DisplayJobs => Page == "Active transfers"
@@ -141,7 +159,7 @@ public sealed class MainViewModel : Bindable
     public string QueueHeading => Page == "History" ? "Migration history" : "Recent migrations";
     public string ActiveCount => Jobs.Count(j => j.Status is "Running" or "Scanning" or "Verifying" or "Paused" or "Queued").ToString("D2");
     public string ActiveSummary => $"{Jobs.Count(j => j.Status is "Running" or "Scanning" or "Verifying")} running · {Jobs.Count(j => j.Status == "Queued")} queued";
-    public string TransferAmount => _current is null ? "0 B" : JobViewModel.FormatBytes(_current.Progress.TransferredBytes);
+    public string TransferAmount => _current is null ? "0 B" : JobViewModel.FormatBytes(_current.Progress.ActualBytesCopied ?? _current.Progress.TransferredBytes);
     public string TransferTotal => _current is null ? "Awaiting a migration" : $"of {JobViewModel.FormatBytes(_current.Progress.TotalBytes)} estimated";
     public string CurrentSpeed => _current?.Speed ?? "—";
     public string VerifiedFiles => Jobs.Sum(j => j.Progress.VerifiedFiles).ToString("N0");
@@ -153,6 +171,7 @@ public sealed class MainViewModel : Bindable
     public string SourceCaption => Preview ? "Source · API" : _current is null ? "Available source" : "Source · filesystem";
     public string DestinationCaption => Preview ? "Destination · cloud" : _current is null ? "Available destination" : "Destination · filesystem";
     public string MigrationStatus => _current?.Status ?? "Idle";
+    public bool CurrentFailed => _current?.IsFailed == true;
     public string ProgressAmount => _current?.Amount ?? "0 B / 0 B";
     public double ProgressPercent => _current?.Progress.Percent ?? 0;
     public string ProgressLabel => _current?.Percent ?? "0.0%";
@@ -187,36 +206,36 @@ public sealed class MainViewModel : Bindable
 
     public void AddFolder(string path)
     {
-        if (Preview || Drives.Any(d => d.Path == path)) return;
-        Drives.Add(new DriveCard(new StorageEndpoint(Path.GetFileName(Path.TrimEndingDirectorySeparator(path)), path, "Manual", "LP", false)));
+        if (Preview) return;
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (Drives.Any(d => string.Equals(d.Path, full, comparison))) return;
+        var name = Path.GetFileName(full);
+        var mounted = Drives.Any(d => d.Endpoint.IsMountedCloud &&
+            full.StartsWith(Path.EndsInDirectorySeparator(d.Path) ? d.Path : d.Path + Path.DirectorySeparatorChar, comparison));
+        Drives.Add(new DriveCard(new StorageEndpoint(string.IsNullOrWhiteSpace(name) ? full : name,
+            full, "Manual", "LP", mounted)));
         Notice = "Local folder added";
         Notify(string.Empty);
     }
 
-    public void Browse(string path)
+    public async Task BrowseAsync(string path)
     {
-        try
-        {
-            ExplorerEntries.Clear();
-            foreach (var item in Directory.EnumerateFileSystemEntries(path).Take(250))
-            {
-                var isDirectory = Directory.Exists(item);
-                ExplorerEntries.Add(new ExplorerEntry(Path.GetFileName(item), isDirectory ? "Folder" : "File",
-                    isDirectory ? "—" : JobViewModel.FormatBytes(new FileInfo(item).Length)));
-            }
-            ExplorerPath = path;
-            Notice = "Showing up to 250 entries";
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Notice = "Unable to open folder: " + ex.Message;
-        }
+        if (Preview) return;
         Navigate("File explorer");
+        await SourceExplorer.OpenAsync(path);
     }
 
-    public async Task StartAsync(MigrationRequest request)
+    public MigrationRequest SetupDefaults(bool fromExplorer = false) =>
+        new(fromExplorer ? SourceExplorer.CurrentPath ?? "" : "", fromExplorer ? DestinationExplorer.CurrentPath ?? "" : "",
+            DefaultBufferMiB, DefaultZeroCopies, DefaultEngine, ParallelTransfers: DefaultParallelTransfers,
+            MemoryBudgetMiB: DefaultMemoryBudgetMiB,
+            SelectedRelativePaths: fromExplorer ? SourceExplorer.SelectedRelativePaths : null);
+
+    public async Task StartAsync(MigrationPlan plan)
     {
         if (Preview || !CanStart) return;
+        var request = plan.Request;
         try { _router.Select(request); }
         catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
         {
@@ -225,7 +244,7 @@ public sealed class MainViewModel : Bindable
         }
         var source = NameFor(request.SourcePath);
         var destination = NameFor(request.DestinationPath);
-        var job = new JobViewModel(request, source, destination);
+        var job = new JobViewModel(request, source, destination) { ReviewedPlan = plan };
         Jobs.Insert(0, job);
         _current = job;
         Navigate("Dashboard");
@@ -254,9 +273,14 @@ public sealed class MainViewModel : Bindable
     }
 
     public Task ExecuteCurrentActionAsync() => ExecuteJobActionAsync(_current);
+    public JobViewModel? CurrentJob => _current;
 
     public string DescribeCurrent() => _current is null ? "Create a migration to see details." :
-        $"{_current.MigrationName}\nEngine: {_current.Engine}\nStatus: {_current.Status}\nAmount: {_current.Amount}\nVerified: {_current.FileCount}\n{_current.Error}";
+        DescribeJob(_current);
+
+    public static string DescribeJob(JobViewModel job) =>
+        $"{job.MigrationName}\nEngine: {job.Engine}\nStatus: {job.Status}\nAmount: {job.Amount}\nVerified: {job.FileCount}\n" +
+        "Native verification establishes filesystem equality. Cloud-provider upload requires independent confirmation.\n" + job.Error;
 
     private async Task RunAsync(JobViewModel job)
     {
@@ -275,19 +299,23 @@ public sealed class MainViewModel : Bindable
             var elapsed = clock.Elapsed - lastTime;
             if (elapsed.TotalSeconds >= 0.2)
             {
-                lastRate = Math.Max(0, (snapshot.TransferredBytes - lastBytes) / elapsed.TotalSeconds);
+                var actual = snapshot.ActualBytesCopied ?? snapshot.TransferredBytes;
+                lastRate = Math.Max(0, (actual - lastBytes) / elapsed.TotalSeconds);
                 lastTime = clock.Elapsed;
-                lastBytes = snapshot.TransferredBytes;
+                lastBytes = actual;
             }
             job.Update(snapshot, snapshot.Phase == MigrationPhase.Completed ? 0 : lastRate);
             Notify(string.Empty);
         });
         try
         {
-            var result = await _router.CopyAsync(job.Request, reporter, _transferCancellation.Token);
+            var result = job.ReviewedPlan is { } plan
+                ? await _router.ExecutePlanAsync(plan, reporter, _transferCancellation.Token)
+                : await _router.CopyAsync(job.Request, reporter, _transferCancellation.Token);
+            job.Result = result;
             job.Update(new MigrationProgress(MigrationPhase.Completed, result.BytesVerified,
-                result.BytesVerified, result.FilesVerified, result.FilesVerified), 0);
-            Notice = "Native copy verified · Source files preserved";
+                result.BytesVerified, result.FilesVerified, result.FilesVerified, ActualBytesCopied: result.BytesCopied), 0);
+            Notice = "Filesystem copy verified · Cloud upload requires confirmation · Source files preserved";
         }
         catch (OperationCanceledException)
         {
@@ -303,6 +331,30 @@ public sealed class MainViewModel : Bindable
         {
             _transferCancellation.Dispose();
             _transferCancellation = null;
+            _busy = false;
+            Notify(string.Empty);
+        }
+    }
+
+    public async Task<CleanupResult?> CleanupAsync(JobViewModel job, string confirmation, bool confirmed)
+    {
+        if (Preview || _busy || !job.CanCleanup || job.Result is null) return null;
+        _busy = true;
+        Notify(string.Empty);
+        try
+        {
+            var result = await _native.CleanupAsync(job.Result, confirmation, confirmed);
+            job.CleanupComplete = result.Issues.Count == 0;
+            Notice = $"Cleanup: {result.DeletedFiles} removed, {result.AlreadyAbsentFiles} already absent, {result.Issues.Count} issues";
+            return result;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+        {
+            Notice = ex.Message;
+            return new CleanupResult(0, 0, [new PlanIssue(job.Request.SourcePath, ex.Message)]);
+        }
+        finally
+        {
             _busy = false;
             Notify(string.Empty);
         }
@@ -330,6 +382,9 @@ public sealed class MainViewModel : Bindable
             "Downloads", "Google Drive");
         completed.Update(new MigrationProgress(MigrationPhase.Completed, 42_600_000_000, 42_600_000_000, 271, 271), 0);
         Jobs.Add(active); Jobs.Add(queued); Jobs.Add(completed); _current = active;
+        SourceExplorer.SetPreview("Yandex Disk (sample)", ("Documents", true, null), ("Photos", true, null),
+            ("Project files", true, null), ("Notes.txt", false, 18000));
+        DestinationExplorer.SetPreview("Google Drive / YANDEX (sample)", ("Backups", true, null), ("Report.pdf", false, 2600000));
         Notice = "Sample data · no cloud calls or file transfers in preview";
         Notify(string.Empty);
     }
