@@ -51,7 +51,8 @@ public sealed record MigrationPlan(
     int SkippedEntries,
     long? AvailableBytes,
     int EffectiveParallelTransfers,
-    string? ConnectionRevision = null)
+    string? ConnectionRevision = null,
+    string? DestinationAccountBinding = null)
 {
     public long TotalBytes => Files.Sum(file => file.Length);
     public long TransferBytes => Files.Where(file => file.Disposition != FileDisposition.Identical).Sum(file => file.Length);

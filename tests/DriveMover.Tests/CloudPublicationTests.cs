@@ -177,7 +177,7 @@ public sealed class CloudPublicationTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => Publisher(handler, reader).PublishAsync(
             new("yandex", "yandex", ""), Planned("yandex"), 1, _ => { }, () => { }, CancellationToken.None));
         Assert.Equal(0, reader.ReadCount);
-        Assert.Single(handler.Requests);
+        Assert.Equal(2, handler.Requests.Count);
     }
 
     [Fact]
@@ -221,18 +221,29 @@ public sealed class CloudPublicationTests : IDisposable
 
     private static HttpResponseMessage Folder() => Json("""{"files":[{"id":"folder-id","mimeType":"application/vnd.google-apps.folder"}]}""");
 
-    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
+        Func<string, string?>? accountIdentity = null) : HttpMessageHandler
     {
         public List<string> Requests { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath is "/drive/v3/about" or "/v1/disk")
+            {
+                var access = request.Headers.Authorization?.Parameter ?? throw new InvalidOperationException("Missing synthetic authorization.");
+                var identity = accountIdentity is null ? access : accountIdentity(access);
+                return Task.FromResult(request.RequestUri.AbsolutePath == "/drive/v3/about"
+                    ? Json(JsonSerializer.Serialize(new { user = new { permissionId = identity } }))
+                    : Json(JsonSerializer.Serialize(new { user = new { uid = identity } })));
+            }
             return send(request, cancellationToken);
         }
     }
 
     private sealed class SyntheticReader(byte[]? content = null) : IRcloneRunner
     {
+        public string Account { get; set; } = "synthetic";
+        public string RootFolderId { get; set; } = "";
         public int ReadCount { get; private set; }
         public Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token, string? input = null, Action<long>? transferred = null)
         {
@@ -240,7 +251,11 @@ public sealed class CloudPublicationTests : IDisposable
             {
                 "about" => """{"free":100000}""",
                 "lsjson" => """{"IsDir":true,"ID":"folder-id"}""",
-                "config" => """{"google":{"type":"drive","scope":"drive","token":"{\"access_token\":\"synthetic\"}"},"yandex":{"type":"yandex","token":"{\"access_token\":\"synthetic\"}"}}""",
+                "config" => JsonSerializer.Serialize(new
+                {
+                    google = new { type = "drive", scope = "drive", token = JsonSerializer.Serialize(new { access_token = Account }), root_folder_id = RootFolderId },
+                    yandex = new { type = "yandex", token = JsonSerializer.Serialize(new { access_token = Account }) }
+                }),
                 _ => throw new InvalidOperationException("Unexpected Rclone operation.")
             };
             return Task.FromResult(new RcloneResponse(0, output, RcloneFailure.None));
@@ -252,6 +267,229 @@ public sealed class CloudPublicationTests : IDisposable
             using var stream = new MemoryStream(content ?? Payload, writable: false);
             await consume(stream, token);
         }
+    }
+
+    [Fact]
+    public async Task QuotaOnIntermediateChunkBlocksWithoutRetry()
+    {
+        var bytes = new byte[1024 * 1024 + 1];
+        var reader = new SyntheticReader(bytes);
+        var handler = new Handler((request, token) =>
+        {
+            var uri = request.RequestUri!;
+            if (uri.AbsolutePath.EndsWith("/generateIds")) return Task.FromResult(Json("""{"ids":["new-id"]}"""));
+            if (uri.AbsolutePath.EndsWith("/new-id")) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Folder());
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return Task.FromResult(initialized);
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}""")
+            });
+        });
+        var ex = await Assert.ThrowsAsync<RcloneException>(() => Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"), Planned("google") with { Length = bytes.Length }, 1, _ => { }, () => { }, CancellationToken.None));
+        Assert.Equal(RcloneFailure.Quota, ex.Failure);
+        Assert.Equal(1, reader.ReadCount);
+    }
+
+    [Fact]
+    public async Task PublisherUsesCurrentAccountAfterExternalConfigChange()
+    {
+        var reader = new SyntheticReader();
+        var seen = new List<string>();
+        var handler = new Handler((request, token) =>
+        {
+            var uri = request.RequestUri!;
+            if (uri.AbsolutePath.EndsWith("/generateIds")) return Task.FromResult(Json("""{"ids":["new-id"]}"""));
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Folder());
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return Task.FromResult(initialized);
+            }
+            seen.Add(request.Headers.Authorization!.Parameter!);
+            return Task.FromResult(Json("""{"id":"new-id"}"""));
+        });
+        var publisher = Publisher(handler, reader);
+        var config = Path.Combine(_root, "synthetic.conf");
+        var connections = new CloudConnections(reader, config);
+        foreach (var account in new[] { "test-a", "test-b" })
+        {
+            reader.Account = account;
+            File.WriteAllText(config, (await reader.RunAsync(["config", "dump"], default)).Output);
+            var destination = await connections.RequireAsync("google", default);
+            await publisher.PublishAsync(destination, Planned("google") with { DestinationPath = $"rclone://google/target/{account}.txt" }, 1, _ => { }, () => { }, default);
+        }
+        Assert.Equal(new[] { "test-a", "test-b" }, seen);
+    }
+
+    [Theory]
+    [InlineData("google", "drive", "drive")]
+    [InlineData("yandex", "yandex", "")]
+    public async Task DifferentAccountCannotCreateDirectoriesOrUploadAgainstReviewedBinding(string name, string provider, string scope)
+    {
+        var reader = new SyntheticReader { Account = "account-a" };
+        var handler = new Handler((_, _) => throw new InvalidOperationException("A changed account must not reach any destination write."));
+        var publisher = Publisher(handler, reader);
+        var destination = new CloudConnection(name, provider, scope);
+        var binding = await publisher.GetAccountBindingAsync(destination, default);
+        Assert.Equal(64, binding.Length);
+        Assert.DoesNotContain("account-a", binding);
+        reader.Account = "account-b";
+        var directoryError = await Assert.ThrowsAsync<IOException>(() => publisher.EnsureDirectoryAsync(destination,
+            new RemoteLocation(name, "target"), binding, default));
+        var uploadError = await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync(destination,
+            Planned(name), 1, _ => { }, () => { }, default, binding));
+        Assert.Contains("account or root changed", directoryError.Message);
+        Assert.Contains("account or root changed", uploadError.Message);
+        Assert.Equal(0, reader.ReadCount);
+        Assert.All(handler.Requests, request => Assert.StartsWith("GET ", request));
+    }
+
+    [Fact]
+    public async Task TokenRotationForTheSameAccountKeepsReviewedBindingAndUsesNewCredential()
+    {
+        var reader = new SyntheticReader { Account = "old-access-token" };
+        var handler = new Handler((request, _) =>
+        {
+            Assert.Equal("new-access-token", request.Headers.Authorization!.Parameter);
+            var uri = request.RequestUri!;
+            if (uri.AbsolutePath.EndsWith("/generateIds")) return Task.FromResult(Json("""{"ids":["new-id"]}"""));
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Folder());
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return Task.FromResult(initialized);
+            }
+            return Task.FromResult(Json("""{"id":"new-id"}"""));
+        }, _ => "stable-provider-account-id");
+        var publisher = Publisher(handler, reader);
+        var destination = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(destination, default);
+        reader.Account = "new-access-token";
+        Assert.Equal(binding, await publisher.GetAccountBindingAsync(destination, default));
+        await publisher.PublishAsync(destination, Planned("google"), 1, _ => { }, () => { }, default, binding);
+        Assert.Equal(1, reader.ReadCount);
+    }
+
+    [Fact]
+    public async Task ChangedRootInSameAccountRequiresNewReview()
+    {
+        var reader = new SyntheticReader { Account = "same-account", RootFolderId = "root-a" };
+        var handler = new Handler((_, _) => throw new InvalidOperationException("Unexpected destination operation."));
+        var publisher = Publisher(handler, reader);
+        var destination = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(destination, default);
+        reader.RootFolderId = "root-b";
+        var error = await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync(destination, Planned("google"), 1,
+            _ => { }, () => { }, default, binding));
+        Assert.Contains("account or root changed", error.Message);
+        Assert.Equal(0, reader.ReadCount);
+    }
+
+    [Fact]
+    public async Task ShortYandexSourceDoesNotRetryAsAnHttpTransportFailure()
+    {
+        var reader = new SyntheticReader([]);
+        var handler = new Handler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/upload"))
+                return Json("""{"href":"https://uploader.dst.yandex.net/upload-target/synthetic"}""");
+            Assert.Equal("uploader.dst.yandex.net", request.RequestUri.Host);
+            await request.Content!.ReadAsByteArrayAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.Created);
+        });
+        var retries = 0;
+        await Assert.ThrowsAnyAsync<EndOfStreamException>(() => Publisher(handler, reader).PublishAsync(new("yandex", "yandex", ""),
+            Planned("yandex"), 1, _ => { }, () => retries++, default));
+        Assert.Equal(1, reader.ReadCount);
+        Assert.Equal(0, retries);
+        Assert.DoesNotContain(handler.Requests, request => request.Contains("/move", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AccountChangeDuringRetryCannotContinuePreviouslyCreatedUploadSession()
+    {
+        var reader = new SyntheticReader { Account = "original-account" };
+        var uploads = 0;
+        var handler = new Handler((request, _) =>
+        {
+            Assert.Equal("original-account", request.Headers.Authorization!.Parameter);
+            var uri = request.RequestUri!;
+            if (uri.AbsolutePath.EndsWith("/generateIds")) return Task.FromResult(Json("""{"ids":["new-id"]}"""));
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Folder());
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return Task.FromResult(initialized);
+            }
+            uploads++;
+            reader.Account = "changed-account";
+            var failed = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            failed.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.Zero);
+            return Task.FromResult(failed);
+        });
+        var publisher = Publisher(handler, reader);
+        var destination = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(destination, default);
+        var error = await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync(destination, Planned("google"), 1,
+            _ => { }, () => { }, default, binding));
+        Assert.Contains("account or root changed", error.Message);
+        Assert.Equal(1, uploads);
+        Assert.Equal(1, reader.ReadCount);
+    }
+
+    [Fact]
+    public async Task MissingAccountIdentityFailsBeforeAnyPayloadOrDestinationWrites()
+    {
+        var reader = new SyntheticReader();
+        var handler = new Handler((_, _) => throw new InvalidOperationException("Unexpected destination request."), _ => null);
+        var publisher = Publisher(handler, reader);
+        var error = await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync(new("google", "drive", "drive"),
+            Planned("google"), 1, _ => { }, () => { }, default));
+        Assert.Contains("account identity is unavailable", error.Message);
+        Assert.Equal(0, reader.ReadCount);
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("google", "drive", "drive")]
+    [InlineData("yandex", "yandex", "")]
+    public async Task FolderCreationUsesTheVerifiedTokenEvenIfConfigChangesAfterIdentityQuery(string name, string provider, string scope)
+    {
+        var reader = new SyntheticReader { Account = "reviewed" };
+        var created = false;
+        var handler = new Handler(async (request, ct) =>
+        {
+            Assert.Equal("reviewed", request.Headers.Authorization!.Parameter);
+            if (provider == "drive")
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds")) return Json("""{"ids":["folder-id"]}""");
+                if (request.Method == HttpMethod.Get) return created ? Folder() : Json("""{"files":[]}""");
+                Assert.Equal(HttpMethod.Post, request.Method);
+                using var metadata = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+                Assert.Equal("application/vnd.google-apps.folder", metadata.RootElement.GetProperty("mimeType").GetString());
+                created = true;
+                return Json("""{"id":"folder-id"}""");
+            }
+            Assert.Equal(HttpMethod.Put, request.Method);
+            Assert.Equal("disk:/target", ParseQuery(request.RequestUri!)["path"]);
+            created = true;
+            return new HttpResponseMessage(HttpStatusCode.Created);
+        }, access => { reader.Account = "changed-after-identity"; return access; });
+        var publisher = Publisher(handler, reader);
+        var destination = new CloudConnection(name, provider, scope);
+        var binding = await publisher.GetAccountBindingAsync(destination, default);
+        reader.Account = "reviewed";
+        await publisher.EnsureDirectoryAsync(destination, new(name, "target"), binding, default);
+        Assert.True(created);
     }
 
     public void Dispose() => Directory.Delete(_root, true);

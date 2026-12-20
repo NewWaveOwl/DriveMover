@@ -85,7 +85,19 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
             await consume(process.StandardOutput.BaseStream, token);
             await process.WaitForExitAsync(token);
             var errors = await stderr;
-            if (process.ExitCode != 0) throw new RcloneException(Classify(process.ExitCode, errors));
+            if (process.ExitCode != 0) throw new RcloneException(Classify(process.ExitCode, errors), RetryAfter(errors));
+        }
+        catch (EndOfStreamException)
+        {
+            // EOF may be the first symptom of a provider-side failure. The pipe has closed,
+            // so wait for the child and classify its real status before reporting a short read.
+            // A successful child with a shorter source retains the original size-change error.
+            try { await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(5), token); }
+            catch (TimeoutException) { /* No child status is available yet; preserve the short read. */ }
+            if (!process.HasExited) throw;
+            var errors = await stderr;
+            if (process.ExitCode != 0) throw new RcloneException(Classify(process.ExitCode, errors), RetryAfter(errors));
+            throw;
         }
         finally
         {
@@ -95,7 +107,8 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
                 // Cancellation still kills the child promptly to unblock a pending pipe read.
                 try { using var ignored = await rc.PostAsync("core/quit", null); }
                 catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException) { }
-                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (process.HasExited) { }
                 await process.WaitForExitAsync();
             }
         }
@@ -130,9 +143,7 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
                 var output = await stdout;
                 var errors = await stderr;
                 var failure = Classify(process.ExitCode, errors);
-                var after = Regex.Match(errors, @"retry[- ]after[^\d]{0,8}(\d{1,5})", RegexOptions.IgnoreCase);
-                return new(process.ExitCode, output, failure,
-                    after.Success ? TimeSpan.FromSeconds(int.Parse(after.Groups[1].Value)) : null);
+                return new(process.ExitCode, output, failure, RetryAfter(errors));
             }
             finally
             {
@@ -196,5 +207,11 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
         if (code == 5 || Regex.IsMatch(errors, "timeout|temporar|connection reset|HTTP 5[0-9][0-9]", RegexOptions.IgnoreCase))
             return RcloneFailure.Transient;
         return RcloneFailure.Permanent;
+    }
+
+    private static TimeSpan? RetryAfter(string errors)
+    {
+        var match = Regex.Match(errors, @"retry[- ]after[^\d]{0,8}(\d{1,5})", RegexOptions.IgnoreCase);
+        return match.Success ? TimeSpan.FromSeconds(int.Parse(match.Groups[1].Value)) : null;
     }
 }

@@ -69,6 +69,21 @@ public sealed class RcloneTests : IDisposable
         Assert.DoesNotContain(runner.Commands, command => command[0] is "copy" or "delete" or "move" or "sync");
     }
 
+    [Fact]
+    public async Task ReviewedPlanCannotPublishAfterDestinationAccountChangesOrWithoutBinding()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        Assert.NotNull(plan.DestinationAccountBinding);
+        await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan with { DestinationAccountBinding = null }));
+        runner.AccountBinding = "different-synthetic-account";
+        var error = await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan));
+        Assert.Contains("account or root changed", error.Message);
+        Assert.Empty(runner.Published);
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "mkdir");
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData(0)]
@@ -166,6 +181,27 @@ public sealed class RcloneTests : IDisposable
         Assert.Equal("test", System.Text.Encoding.UTF8.GetString(streamed.ToArray()));
     }
 
+    [Fact]
+    public async Task MissingSourcePreservesRcloneFailure()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var p = new RcloneProvisioner(_root);
+        await p.InstallAsync();
+        var config = Path.Combine(_root, "synthetic.conf");
+        File.WriteAllText(config, "[syntheticlocal]\ntype = local\n");
+        var runner = new RcloneProcess(p, config);
+        var source = new RemoteLocation("syntheticlocal", Path.Combine(_root, "missing", "file.txt").Replace('\\', '/'));
+        var baseline = await runner.RunAsync(["cat", source.Argument], default);
+        Assert.NotEqual(0, baseline.ExitCode);
+        var error = await Assert.ThrowsAsync<RcloneException>(() => runner.ReadFileAsync(source, async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
+        Assert.Equal(baseline.Failure, error.Failure);
+        var shortFile = Path.Combine(_root, "short.txt");
+        await File.WriteAllTextAsync(shortFile, "short");
+        var shorter = new RemoteLocation("syntheticlocal", shortFile.Replace('\\', '/'));
+        await Assert.ThrowsAsync<EndOfStreamException>(() => runner.ReadFileAsync(shorter,
+            async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
+    }
+
     public void Dispose()
     {
         // Windows can keep a recently executed test binary locked briefly after process exit.
@@ -194,6 +230,7 @@ public sealed class RcloneTests : IDisposable
         public bool WrongCopiedHash { get; init; }
         public bool DuplicateAfterPublication { get; init; }
         public Queue<RcloneFailure> Failures { get; init; } = new();
+        public string AccountBinding { get; set; } = "reviewed-synthetic-account";
 
         public Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token, string? input = null, Action<long>? transferred = null)
         {
@@ -223,8 +260,17 @@ public sealed class RcloneTests : IDisposable
         public Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token) =>
             throw new InvalidOperationException("The fake publisher owns synthetic payloads.");
 
-        public Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token)
+        public Task<string> GetAccountBindingAsync(CloudConnection destination, CancellationToken token) => Task.FromResult(AccountBinding);
+
+        public async Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token)
         {
+            Assert.Equal(AccountBinding, expectedBinding);
+            (await RunAsync(["mkdir", directory.Argument], token)).RequireSuccess();
+        }
+
+        public Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null)
+        {
+            Assert.Equal(AccountBinding, expectedBinding);
             token.ThrowIfCancellationRequested();
             PublicationAttempts++;
             while (Failures.TryDequeue(out var failure))

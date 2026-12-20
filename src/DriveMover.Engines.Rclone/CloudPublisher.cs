@@ -2,15 +2,17 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
-using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using DriveMover.Domain;
 
 namespace DriveMover.Engines.Rclone;
 
 public interface ICloudPublisher
 {
+    Task<string> GetAccountBindingAsync(CloudConnection destination, CancellationToken token);
+    Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token);
     Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
-        Action<long> progress, Action retrying, CancellationToken token);
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null);
 }
 
 /// <summary>Provider create-only publication; Rclone reads the source through a bounded pipe.</summary>
@@ -23,7 +25,6 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
     private const string GoogleUpload = "https://www.googleapis.com/upload/drive/v3/files";
     private const string YandexApi = "https://cloud-api.yandex.net/v1/disk";
     private readonly SemaphoreSlim _credentialGate = new(1, 1);
-    private readonly ConcurrentDictionary<(string Name, string Revision), CloudAccess> _credentials = new();
 
     // These characters can represent backend-specific encoded filenames. Publication must not
     // guess how to translate them into a different provider's path syntax.
@@ -31,7 +32,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         !path.Any(c => c is '‛' or '\uFFFD' || c is >= '\u2400' and <= '\u2426' || c is >= '\uFF01' and <= '\uFF5E');
 
     public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
-        Action<long> progress, Action retrying, CancellationToken token)
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null)
     {
         var source = RemoteLocation.Parse(file.SourcePath);
         var target = RemoteLocation.Parse(file.DestinationPath);
@@ -45,14 +46,18 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         var stageName = $".drivemover-{Guid.NewGuid():N}.partial";
         var stageFolder = parent.Length == 0 ? stageName : $"{parent}/{stageName}";
         var stageUploaded = false;
-        var revision = connections.Revision();
+        var forceRefresh = false;
 
         for (var attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
             try
             {
-                var access = await GetAccessAsync(destination, revision, token);
+                // Read the current Rclone credentials for each publication attempt. Identify the
+                // account using the very same token that will authorize every destination write.
+                var (access, binding) = await GetVerifiedAccessAsync(destination, expectedBinding, forceRefresh, token);
+                expectedBinding ??= binding;
+                forceRefresh = false;
 
                 if (destination.Provider == "drive")
                 {
@@ -87,7 +92,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
             }
             catch (RcloneException ex) when (attempt < 3 && ex.Failure is RcloneFailure.Transient or RcloneFailure.RateLimited or RcloneFailure.Authentication)
             {
-                if (ex.Failure == RcloneFailure.Authentication) _credentials.TryRemove((destination.Name, revision), out _);
+                forceRefresh = ex.Failure == RcloneFailure.Authentication;
                 retrying();
                 await Task.Delay(ex.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), token);
             }
@@ -98,27 +103,72 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         }
     }
 
-    private async Task<CloudAccess> GetAccessAsync(CloudConnection destination, string revision, CancellationToken token)
+    private async Task<CloudAccess> GetAccessAsync(CloudConnection destination, bool forceRefresh, CancellationToken token)
     {
-        var key = (destination.Name, revision);
-        if (_credentials.TryGetValue(key, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1)) return cached;
+        // Serialize token refreshes without retaining credentials between calls or migrations.
         await _credentialGate.WaitAsync(token);
         try
         {
-            if (_credentials.TryGetValue(key, out cached) && cached.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1)) return cached;
-            foreach (var existing in _credentials.Keys.Where(key => key.Revision != revision)) _credentials.TryRemove(existing, out _);
-            // Rclone owns refresh. A quota query may be unavailable for an app-folder scope,
-            // so a normal root listing is also sufficient to open the authorized backend.
+            CloudAccess? access = null;
+            try { access = await connections.AccessAsync(destination, token); }
+            catch (RcloneException ex) when (ex.Failure == RcloneFailure.Authentication) { }
+            if (!forceRefresh && access is not null && access.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1)) return access;
+            // Rclone owns refresh. Read the current token again after opening the backend.
             var root = new RemoteLocation(destination.Name, "").Argument;
             var refreshed = await runner.RunAsync(["about", root, "--json"], token);
             if (refreshed.Failure is RcloneFailure.Permanent or RcloneFailure.Authentication or RcloneFailure.Missing)
                 refreshed = await runner.RunAsync(["lsjson", root, "--max-depth", "1"], token);
             refreshed.RequireSuccess();
-            var access = await connections.AccessAsync(destination, token);
-            _credentials[key] = access;
-            return access;
+            return await connections.AccessAsync(destination, token);
         }
         finally { _credentialGate.Release(); }
+    }
+
+    public async Task<string> GetAccountBindingAsync(CloudConnection destination, CancellationToken token)
+    {
+        var refresh = false;
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return (await GetVerifiedAccessAsync(destination, null, refresh, token)).Binding; }
+            catch (RcloneException ex) when (attempt < 3 && ex.Failure is RcloneFailure.Transient or RcloneFailure.RateLimited or RcloneFailure.Authentication)
+            {
+                refresh = ex.Failure == RcloneFailure.Authentication;
+                await Task.Delay(ex.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), token);
+            }
+        }
+    }
+
+    private async Task<(CloudAccess Access, string Binding)> GetVerifiedAccessAsync(CloudConnection destination,
+        string? expectedBinding, bool forceRefresh, CancellationToken token)
+    {
+        var access = await GetAccessAsync(destination, forceRefresh, token);
+        var uri = destination.Provider switch
+        {
+            "drive" => $"{GoogleApi}/about?fields=user(permissionId)",
+            "yandex" => $"{YandexApi}?fields=user.uid",
+            _ => throw new NotSupportedException("No account identity endpoint for this provider.")
+        };
+        using var response = await SendAsync(HttpMethod.Get, uri, access, null, token);
+        await RequireAsync(response, token);
+        using var metadata = Parse(await response.Content.ReadAsStringAsync(token));
+        var key = destination.Provider == "drive" ? "permissionId" : "uid";
+        if (!metadata.RootElement.TryGetProperty("user", out var user) || user.ValueKind != JsonValueKind.Object ||
+            !user.TryGetProperty(key, out var identity))
+            throw new IOException("Destination account identity is unavailable. Authorize account information access and review the migration again.");
+        var account = identity.ValueKind == JsonValueKind.String ? identity.GetString() :
+            destination.Provider == "yandex" && identity.ValueKind == JsonValueKind.Number ? identity.GetRawText() : null;
+        if (string.IsNullOrWhiteSpace(account)) throw new IOException("Destination account identity is unavailable. Review the migration again.");
+
+        // Persist only a digest of the provider's stable account and selected namespace. Token
+        // rotation for the same account is allowed; a different account or root fails closed.
+        var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            destination.Provider, destination.Name, destination.Scope, Account = account,
+            access.RootId, access.TeamDriveId, access.AppFolder, access.ClientId
+        })));
+        if (expectedBinding is not null && !binding.Equals(expectedBinding, StringComparison.Ordinal))
+            throw new IOException("Destination cloud account or root changed since review. Review a new migration plan.");
+        return (access, binding);
     }
 
     private async Task<string> GoogleParentAsync(string folder, CloudAccess access, CancellationToken token)
@@ -134,21 +184,105 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         if (folder.Length == 0) return parent;
         foreach (var segment in folder.Split('/'))
         {
-            var escaped = segment.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);
-            var query = $"'{parent}' in parents and name = '{escaped}' and trashed = false";
-            using var response = await SendAsync(HttpMethod.Get,
-                $"{GoogleApi}/files?q={Uri.EscapeDataString(query)}&fields=nextPageToken,files(id,mimeType)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true",
-                access, null, token);
-            await RequireAsync(response, token);
-            using var json = Parse(await response.Content.ReadAsStringAsync(token));
-            var files = json.RootElement.GetProperty("files");
-            if (files.GetArrayLength() == 0) throw new RcloneException(RcloneFailure.Missing);
-            if (files.GetArrayLength() != 1 || (json.RootElement.TryGetProperty("nextPageToken", out var next) && !string.IsNullOrEmpty(next.GetString())) ||
-                files[0].GetProperty("mimeType").GetString() != "application/vnd.google-apps.folder")
-                throw new RcloneException(RcloneFailure.Conflict);
-            parent = ValidateGoogleId(files[0].GetProperty("id").GetString());
+            parent = await FindGoogleFolderAsync(parent, segment, access, token) ?? throw new RcloneException(RcloneFailure.Missing);
         }
         return parent;
+    }
+
+    private async Task<string?> FindGoogleFolderAsync(string parent, string segment, CloudAccess access, CancellationToken token)
+    {
+        var escaped = segment.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);
+        var query = $"'{parent}' in parents and name = '{escaped}' and trashed = false";
+        using var response = await SendAsync(HttpMethod.Get,
+            $"{GoogleApi}/files?q={Uri.EscapeDataString(query)}&fields=nextPageToken,files(id,mimeType)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true",
+            access, null, token);
+        await RequireAsync(response, token);
+        using var json = Parse(await response.Content.ReadAsStringAsync(token));
+        var files = json.RootElement.GetProperty("files");
+        if (json.RootElement.TryGetProperty("nextPageToken", out var next) && !string.IsNullOrEmpty(next.GetString()))
+            throw new RcloneException(RcloneFailure.Conflict);
+        if (files.GetArrayLength() == 0) return null;
+        if (files.GetArrayLength() != 1 || files[0].GetProperty("mimeType").GetString() != "application/vnd.google-apps.folder")
+            throw new RcloneException(RcloneFailure.Conflict);
+        return ValidateGoogleId(files[0].GetProperty("id").GetString());
+    }
+
+    public async Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedBinding);
+        if (directory.Name != destination.Name || !CanPublishPath(directory.Folder)) throw new IOException("Invalid destination directory.");
+        var reservedIds = new Dictionary<(string Parent, string Name), string>();
+        var forceRefresh = false;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                // Folder creation also uses the bound token. A config edit cannot redirect an
+                // Rclone mkdir to a different account between identity verification and a write.
+                var (access, _) = await GetVerifiedAccessAsync(destination, expectedBinding, forceRefresh, token);
+                await EnsureDirectoryCoreAsync(destination, directory, access, reservedIds, token);
+                return;
+            }
+            catch (RcloneException ex) when (attempt < 3 && ex.Failure is RcloneFailure.Transient or RcloneFailure.RateLimited or RcloneFailure.Authentication)
+            {
+                forceRefresh = ex.Failure == RcloneFailure.Authentication;
+                await Task.Delay(ex.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), token);
+            }
+        }
+    }
+
+    private async Task EnsureDirectoryCoreAsync(CloudConnection destination, RemoteLocation directory, CloudAccess access,
+        Dictionary<(string Parent, string Name), string> reservedIds, CancellationToken token)
+    {
+        if (directory.Folder.Length == 0) return;
+        if (destination.Provider == "drive")
+        {
+            var parent = ValidateGoogleId(access.RootId);
+            foreach (var name in directory.Folder.Split('/'))
+            {
+                var key = (parent, name);
+                var existing = await FindGoogleFolderAsync(parent, name, access, token);
+                if (existing is not null)
+                {
+                    if (reservedIds.TryGetValue(key, out var reserved) && reserved != existing) throw new RcloneException(RcloneFailure.Conflict);
+                    parent = existing;
+                    continue;
+                }
+                if (!reservedIds.TryGetValue(key, out var id))
+                {
+                    id = await GenerateGoogleIdAsync(access, token);
+                    reservedIds.Add(key, id);
+                }
+                var metadata = new { id, name, parents = new[] { parent }, mimeType = "application/vnd.google-apps.folder" };
+                using var created = await SendAsync(HttpMethod.Post, $"{GoogleApi}/files?supportsAllDrives=true&fields=id", access,
+                    JsonContent.Create(metadata), token);
+                // A retried create with the same generated ID can conflict because the earlier
+                // request succeeded. Check the object before retrying, without allocating a new ID.
+                if (created.StatusCode != HttpStatusCode.Conflict) await RequireAsync(created, token);
+                // A same-name concurrent folder is ambiguous, even when both objects are preserved.
+                parent = await FindGoogleFolderAsync(parent, name, access, token) ?? throw new RcloneException(RcloneFailure.Transient);
+                if (parent != id) throw new RcloneException(RcloneFailure.Conflict);
+            }
+        }
+        else if (destination.Provider == "yandex")
+        {
+            var path = access.AppFolder ? "app:/" : "disk:/";
+            foreach (var name in directory.Folder.Split('/'))
+            {
+                path += name;
+                var uri = $"{YandexApi}/resources?path={Uri.EscapeDataString(path)}";
+                using var created = await SendAsync(HttpMethod.Put, uri, access, null, token);
+                if (created.StatusCode == HttpStatusCode.Conflict)
+                {
+                    using var existing = await SendAsync(HttpMethod.Get, uri + "&fields=type", access, null, token);
+                    await RequireAsync(existing, token);
+                    using var json = Parse(await existing.Content.ReadAsStringAsync(token));
+                    if (json.RootElement.GetProperty("type").GetString() != "dir") throw new RcloneException(RcloneFailure.Conflict);
+                }
+                else await RequireAsync(created, token);
+                path += "/";
+            }
+        }
     }
 
     private static string ValidateGoogleId(string? id) =>
@@ -220,10 +354,15 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                 using var uploaded = await SendAsync(HttpMethod.Put, session.AbsoluteUri, access, content, ct);
                 offset += size;
                 if (offset == file.Length) await RequireAsync(uploaded, ct);
-                else if ((int)uploaded.StatusCode != 308 ||
-                    !uploaded.Headers.TryGetValues("Range", out var range) ||
-                    range.SingleOrDefault() != $"bytes=0-{offset - 1}")
-                    throw new RcloneException(RcloneFailure.Transient);
+                else
+                {
+                    // A 308 is the expected resumable acknowledgment, not an HTTP error.
+                    // Every other unsuccessful response must retain its provider failure class.
+                    if ((int)uploaded.StatusCode != 308) await RequireAsync(uploaded, ct);
+                    if ((int)uploaded.StatusCode != 308 || !uploaded.Headers.TryGetValues("Range", out var range) ||
+                        range.SingleOrDefault() != $"bytes=0-{offset - 1}")
+                        throw new RcloneException(RcloneFailure.Transient);
+                }
                 progress(offset);
             }
         }, token);
@@ -333,7 +472,14 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         try { return await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token); }
-        catch (HttpRequestException) { throw new RcloneException(RcloneFailure.Transient); }
+        catch (HttpRequestException ex)
+        {
+            // HttpClient can wrap a premature source EOF while serializing a streaming upload.
+            // Preserve that signal so the Rclone reader can inspect its actual child exit status.
+            for (Exception? cause = ex.InnerException; cause is not null; cause = cause.InnerException)
+                if (cause is PrematureSourceEndException) throw new EndOfStreamException("Source stream ended before the reviewed size.");
+            throw new RcloneException(RcloneFailure.Transient);
+        }
     }
 
     private static async Task RequireAsync(HttpResponseMessage response, CancellationToken token)
@@ -384,6 +530,8 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         return uri;
     }
 
+    private sealed class PrematureSourceEndException() : EndOfStreamException("Source stream ended before the reviewed size.");
+
     private sealed class ExactStreamContent(Stream source, long length, int bufferSize, Action<long> report) : HttpContent
     {
         protected override bool TryComputeLength(out long computed) { computed = length; return true; }
@@ -398,7 +546,8 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
             while (sent < length)
             {
                 var size = (int)Math.Min(buffer.Length, length - sent);
-                await source.ReadExactlyAsync(buffer.AsMemory(0, size), token);
+                try { await source.ReadExactlyAsync(buffer.AsMemory(0, size), token); }
+                catch (EndOfStreamException) { throw new PrematureSourceEndException(); }
                 if (sent + size == length) await RequireEofAsync(source, token);
                 await destination.WriteAsync(buffer.AsMemory(0, size), token);
                 sent += size;

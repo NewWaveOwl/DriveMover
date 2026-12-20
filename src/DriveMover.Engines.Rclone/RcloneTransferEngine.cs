@@ -65,6 +65,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new NotSupportedException("Choose different cloud providers for this direct migration.");
         if (to.Provider == "drive" && to.Scope == "drive.readonly")
             throw new IOException("Google Drive destination requires write authorization.");
+        var accountBinding = await publisher.GetAccountBindingAsync(to, cancellationToken);
         var sourceEntries = await ListAsync(source, false, cancellationToken);
         var destinationEntries = await ListAsync(destination, true, cancellationToken);
         var filter = request.Filter ?? new();
@@ -131,8 +132,9 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             issues.Add(new(destination.ToString(), "Insufficient reported destination cloud capacity."));
         if (capacity is null) issues.Add(new(destination.ToString(), "Provider capacity is unknown.", false));
         issues.Add(new(destination.ToString(), "Direct cloud route uses memory buffers. OS paging and provider-side processing are outside DriveMover's control.", false));
+        await RequireAccountBindingAsync(to, accountBinding, cancellationToken);
         return new(request with { SourcePath = source.ToString(), DestinationPath = destination.ToString(), Engine = Kind },
-            files, directories, issues, skipped, capacity, parallel, connections.Revision());
+            files, directories, issues, skipped, capacity, parallel, connections.Revision(), accountBinding);
     }
 
     public async Task<MigrationResult> CopyAsync(MigrationRequest request, IProgress<MigrationProgress>? progress = null,
@@ -144,8 +146,11 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     {
         using var lease = connections.AcquireLease();
         if (!plan.CanStart) throw new IOException("Resolve migration plan conflicts before starting.");
+        if (string.IsNullOrWhiteSpace(plan.DestinationAccountBinding)) throw new IOException("The reviewed plan has no destination account binding. Review a new migration plan.");
         if (plan.ConnectionRevision != connections.Revision()) throw new IOException("Cloud connections changed since review. Review a new migration plan.");
         var fresh = await CreatePlanAsync(plan.Request, cancellationToken);
+        if (fresh.DestinationAccountBinding != plan.DestinationAccountBinding)
+            throw new IOException("Destination cloud account or root changed since review. Review a new migration plan.");
         if (!fresh.CanStart || !fresh.DestinationDirectories.SequenceEqual(plan.DestinationDirectories) ||
             fresh.Files.Count != plan.Files.Count ||
             fresh.Files.Zip(plan.Files).Any(pair => !SameSnapshot(pair.First, pair.Second) ||
@@ -161,9 +166,9 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied));
         Report(MigrationPhase.Copying, alreadyVerified, fresh.IdenticalFiles);
         // Directories are created without replacing objects, before provider-native create-only publication.
-        (await RetryAsync(["mkdir", destination.Argument], cancellationToken)).RequireSuccess();
+        await publisher.EnsureDirectoryAsync(targetConnection, destination, plan.DestinationAccountBinding, cancellationToken);
         foreach (var folder in fresh.DestinationDirectories.OrderBy(path => path.Length))
-            (await RetryAsync(["mkdir", RemoteLocation.Parse(folder).Argument], cancellationToken)).RequireSuccess();
+            await publisher.EnsureDirectoryAsync(targetConnection, RemoteLocation.Parse(folder), plan.DestinationAccountBinding, cancellationToken);
 
         var chunk = fresh.Request.BufferMiB >= 8 ? 8 : fresh.Request.BufferMiB >= 4 ? 4 : fresh.Request.BufferMiB >= 2 ? 2 : 1;
         var progressLock = new object();
@@ -186,7 +191,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
             {
                 lock (progressLock) Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
-            }, token);
+            }, token, plan.DestinationAccountBinding);
             OnProgress(file.Length);
         });
 
@@ -194,8 +199,10 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         Dictionary<string, Entry> afterSource, afterDestination;
         try
         {
+            await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
             afterSource = await ListAsync(source, false, cancellationToken);
             afterDestination = await ListAsync(destination, false, cancellationToken);
+            await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
         }
         catch (DuplicateRemotePathException ex)
         {
@@ -226,6 +233,12 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         }
         Report(issues.Count == 0 ? MigrationPhase.Completed : MigrationPhase.Unverified, plan.TotalBytes, verified);
         return new(verified, verifiedBytes, fresh.Request, BytesCopied: copied, VerificationIssues: issues, ProviderVerified: true);
+    }
+
+    private async Task RequireAccountBindingAsync(CloudConnection destination, string expectedBinding, CancellationToken token)
+    {
+        if (await publisher.GetAccountBindingAsync(destination, token) != expectedBinding)
+            throw new IOException("Destination cloud account or root changed since review. Review a new migration plan.");
     }
 
     private static bool SameSnapshot(PlannedFile a, PlannedFile b) =>
