@@ -17,6 +17,7 @@ public sealed record RemoteLocation(string Name, string Folder)
     }
 
     public static bool ValidName(string name) => name.Length is > 0 and <= 64 &&
+        !(name.Length == 1 && char.IsAsciiLetter(name[0])) &&
         char.IsAsciiLetterOrDigit(name[0]) && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
 
     public static bool ValidRelative(string value) => value.Length > 0 &&
@@ -29,6 +30,8 @@ public sealed record RemoteLocation(string Name, string Folder)
         return this with { Folder = Folder.Length == 0 ? relative : $"{Folder}/{relative}" };
     }
 
-    public string Argument => $"{Name}:{Folder}";
+    public string Argument => ValidName(Name) && (Folder.Length == 0 || ValidRelative(Folder))
+        ? $"{Name}:{Folder}"
+        : throw new ArgumentException("Invalid or ambiguous Rclone connection path.");
     public override string ToString() => $"{Prefix}{Name}/{Folder}";
 }

@@ -15,10 +15,10 @@ public sealed class AppRuntime
         CreatePrivateDirectory(Root);
         var config = Path.Combine(Root, "rclone.conf");
         Provisioner = new(Root);
-        OwnedProcesses = new(Path.Combine(Root, "worker-processes"));
+        OwnedProcesses = new(Path.Combine(Root, "worker-processes"), Provisioner.ExecutablePath);
         var runner = new RcloneProcess(Provisioner, config, workerProcess ? OwnedProcesses : null);
         Connections = new(runner, config);
-        Router = new([new NativeTransferEngine(), new RcloneTransferEngine(runner, Connections)]);
+        Router = new([new NativeTransferEngine(), new RcloneTransferEngine(runner, Connections, new CloudPublisher(runner, Connections))]);
     }
 
     public string Root { get; }

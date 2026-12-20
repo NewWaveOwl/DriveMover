@@ -219,6 +219,7 @@
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
+                <Button Classes="link" Content="Load older migrations" Click="LoadOlderJobsClick" IsVisible="{Binding HasOlderJobs}" />
                 <Border IsVisible="{Binding !HasJobs}" Background="{StaticResource SubtleBrush}" CornerRadius="6" Padding="15" MinHeight="90">
                   <StackPanel Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="No migrations in this view yet." FontSize="14" />

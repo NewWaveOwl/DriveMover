@@ -52,11 +52,12 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string DestinationName { get; } = destinationName;
     public string MigrationName => $"{SourceName} → {DestinationName}";
     public string Engine => Request.Engine == EnginePreference.Automatic ? (RemoteLocation.IsRemote(Request.SourcePath) ? "Rclone" : "Native") : Request.Engine.ToString();
-    public MigrationPlan? ReviewedPlan { get; init; }
-    public MigrationResult? Result { get; set; }
+    public VerificationSummary? Result { get; set; }
+    public IReadOnlyList<PlanIssue> VerificationIssues { get; set; } = [];
+    public string? ReviewedPlanSummary { get; set; }
     public bool CleanupComplete { get; set; }
     public bool CanCleanup => !CleanupComplete && Request.Action == MigrationAction.MoveAfterVerification &&
-        Result is { FilesVerified: > 0, VerifiedItems: not null };
+        Result is { FilesVerified: > 0, ReceiptCount: > 0 };
 
     public MigrationProgress Progress { get; private set; } = new(MigrationPhase.Scanning, 0, 0, 0, 0);
     public double BytesPerSecond { get; private set; }
@@ -112,6 +113,9 @@ public sealed class MainViewModel : Bindable
     private readonly MigrationRouter _router;
     private readonly AppRuntime? _runtime;
     private bool _refreshing;
+    private long? _historyCursor;
+    private bool _olderLoaded;
+    private Guid? _lastActiveId;
     private readonly DispatcherTimer? _timer;
     private JobViewModel? _current;
     private string _page = "Dashboard";
@@ -174,6 +178,7 @@ public sealed class MainViewModel : Bindable
         ? Jobs.Where(j => j.Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Paused" or "Blocked" or "Queued").ToArray()
         : Page == "History" ? Jobs.Where(j => j.Status is "Verified" or "Failed" or "Unverified").ToArray() : Jobs.ToArray();
     public bool HasJobs => DisplayJobs.Count > 0;
+    public bool HasOlderJobs => Page is "History" or "Active transfers" && _historyCursor.HasValue;
     public string QueueHeading => Page == "History" ? "Migration history" : "Recent migrations";
     public string ActiveCount => Jobs.Count(j => j.Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Paused" or "Blocked" or "Queued").ToString("D2");
     public string ActiveSummary => $"{Jobs.Count(j => j.Status is "Running" or "Scanning" or "Verifying" or "Retrying")} running · {Jobs.Count(j => j.Status == "Queued")} queued";
@@ -310,7 +315,50 @@ public sealed class MainViewModel : Bindable
     public static string DescribeJob(JobViewModel job) =>
         $"{job.MigrationName}\nEngine: {job.Engine}\nStatus: {job.Status}\nAmount: {job.Amount}\nVerified: {job.FileCount}\n" +
         (job.Engine == "Rclone" ? "Verified files have matching provider hashes.\n" : "Native verification establishes filesystem equality. Cloud-provider upload requires independent confirmation.\n") +
-        string.Join("\n", (job.Result?.VerificationIssues ?? []).Take(12).Select(issue => $"{issue.Path}: {issue.Message}")) + "\n" + job.Error;
+        job.ReviewedPlanSummary + "\n" + string.Join("\n", job.VerificationIssues.Take(12).Select(issue => $"{issue.Path}: {issue.Message}")) + "\n" + job.Error;
+
+    public async Task LoadJobDetailsAsync(JobViewModel job)
+    {
+        if (Preview) return;
+        try
+        {
+            var reviewed = await Runtime.Worker.GetPlanAsync(job.Id);
+            job.ReviewedPlanSummary = $"Reviewed selection: {reviewed.Files.Count:N0} files · {JobViewModel.FormatBytes(reviewed.TotalBytes)} · {reviewed.IdenticalFiles:N0} already identical";
+            if (job.Result is { IssueCount: > 0 }) job.VerificationIssues = (await Runtime.Worker.GetVerificationPageAsync(job.Id)).Issues;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException) { Notice = ex.Message; }
+    }
+
+    public async Task LoadOlderJobsAsync()
+    {
+        if (_refreshing || _historyCursor is null || Preview) return;
+        _refreshing = true;
+        try
+        {
+            var page = await Runtime.Worker.ListPageAsync(_historyCursor);
+            foreach (var snapshot in page.Jobs) ApplySummary(snapshot, append: true);
+            _olderLoaded = true;
+            _historyCursor = page.NextCursor;
+            Notify(string.Empty);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException) { Notice = ex.Message; }
+        finally { _refreshing = false; }
+    }
+
+    private void ApplySummary(JobSummary snapshot, bool append = false)
+    {
+        var job = Jobs.FirstOrDefault(item => item.Id == snapshot.Id);
+        if (job is null)
+        {
+            job = new(snapshot.Request, NameFor(snapshot.Request.SourcePath), NameFor(snapshot.Request.DestinationPath)) { Id = snapshot.Id };
+            if (append) Jobs.Add(job); else Jobs.Insert(0, job);
+        }
+        var rate = Math.Max(0, (snapshot.Progress.ActualBytesCopied ?? snapshot.Progress.TransferredBytes) -
+            (job.Progress.ActualBytesCopied ?? job.Progress.TransferredBytes));
+        job.Result = snapshot.Result;
+        job.Update(snapshot.Progress, rate);
+        if (snapshot.State != JobState.Running) job.SetStatus(snapshot.State.ToString(), snapshot.Error);
+    }
 
     private async Task RefreshJobsAsync()
     {
@@ -318,23 +366,13 @@ public sealed class MainViewModel : Bindable
         _refreshing = true;
         try
         {
-            var snapshots = await Runtime.Worker.ListAsync();
-            foreach (var snapshot in snapshots)
-            {
-                var job = Jobs.FirstOrDefault(item => item.Id == snapshot.Id);
-                if (job is null)
-                {
-                    job = new(snapshot.Plan.Request, NameFor(snapshot.Plan.Request.SourcePath), NameFor(snapshot.Plan.Request.DestinationPath))
-                        { Id = snapshot.Id, ReviewedPlan = snapshot.Plan };
-                    Jobs.Insert(0, job);
-                }
-                var rate = Math.Max(0, (snapshot.Progress.ActualBytesCopied ?? snapshot.Progress.TransferredBytes) -
-                    (job.Progress.ActualBytesCopied ?? job.Progress.TransferredBytes));
-                job.Result = snapshot.Result;
-                job.Update(snapshot.Progress, rate);
-                if (snapshot.State != JobState.Running) job.SetStatus(snapshot.State.ToString(), snapshot.Error);
-            }
-            _busy = snapshots.Any(job => job.State is JobState.Queued or JobState.Running);
+            var page = await Runtime.Worker.ListPageAsync();
+            foreach (var snapshot in page.Jobs.Reverse()) ApplySummary(snapshot);
+            if (!_olderLoaded) _historyCursor = page.NextCursor;
+            foreach (var id in new[] { page.ActiveJobId, _lastActiveId }.Distinct())
+                if (id.HasValue && page.Jobs.All(job => job.Id != id.Value)) ApplySummary(await Runtime.Worker.GetSummaryAsync(id.Value));
+            _lastActiveId = page.ActiveJobId;
+            _busy = page.ActiveJobId.HasValue;
             _current ??= Jobs.FirstOrDefault();
             Notify(string.Empty);
         }
@@ -352,7 +390,9 @@ public sealed class MainViewModel : Bindable
         Notify(string.Empty);
         try
         {
-            var result = await _native.CleanupAsync(job.Result, confirmation, confirmed);
+            var receipts = await Runtime.Worker.GetResultAsync(job.Id, includeReceipts: true)
+                ?? throw new IOException("Verification receipts are missing.");
+            var result = await _native.CleanupAsync(receipts, confirmation, confirmed);
             job.CleanupComplete = result.Issues.Count == 0;
             Notice = $"Cleanup: {result.DeletedFiles} removed, {result.AlreadyAbsentFiles} already absent, {result.Issues.Count} issues";
             return result;

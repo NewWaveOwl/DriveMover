@@ -9,8 +9,10 @@ using DriveMover.Engines.Rclone;
 
 namespace DriveMover.Infrastructure;
 
-internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null);
-internal sealed record WorkerResponse(Guid Id = default, IReadOnlyList<StoredJob>? Jobs = null, string? Error = null);
+internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null, long? Cursor = null, int Offset = 0);
+internal sealed record WorkerResponse(Guid Id = default, JobPage? Page = null, JobSummary? Summary = null,
+    MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null);
+internal sealed class WorkerMessageTooLargeException() : IOException("Migration metadata exceeds the worker message limit.");
 
 internal static class WorkerProtocol
 {
@@ -20,7 +22,7 @@ internal static class WorkerProtocol
     public static async Task WriteAsync<T>(Stream stream, T data, CancellationToken token)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(data);
-        if (bytes.Length > 64 * 1024 * 1024) throw new IOException("Migration metadata exceeds the worker message limit.");
+        if (bytes.Length > 64 * 1024 * 1024) throw new WorkerMessageTooLargeException();
         await stream.WriteAsync(BitConverter.GetBytes(bytes.Length), token);
         await stream.WriteAsync(bytes, token);
         await stream.FlushAsync(token);
@@ -43,8 +45,36 @@ public sealed class WorkerClient(string root)
     public async Task<Guid> SubmitAsync(MigrationPlan plan, CancellationToken token = default) =>
         (await SendAsync(new("submit", Plan: plan), token)).Id;
 
-    public async Task<IReadOnlyList<StoredJob>> ListAsync(CancellationToken token = default) =>
-        (await SendAsync(new("list"), token)).Jobs ?? [];
+    public async Task<JobPage> ListPageAsync(long? cursor = null, CancellationToken token = default) =>
+        (await SendAsync(new("list", Cursor: cursor), token)).Page ?? throw new IOException("Worker returned no job page.");
+
+    public async Task<JobSummary> GetSummaryAsync(Guid id, CancellationToken token = default) =>
+        (await SendAsync(new("summary", id), token)).Summary ?? throw new IOException("Worker job is missing.");
+
+    public async Task<MigrationPlan> GetPlanAsync(Guid id, CancellationToken token = default) =>
+        (await SendAsync(new("plan", id), token)).Plan ?? throw new IOException("Reviewed plan is missing.");
+
+    public async Task<VerificationPage> GetVerificationPageAsync(Guid id, int offset = 0, CancellationToken token = default) =>
+        (await SendAsync(new("verification", id, Offset: offset), token)).Verification ?? throw new IOException("Verification page is missing.");
+
+    public async Task<MigrationResult?> GetResultAsync(Guid id, bool includeReceipts, CancellationToken token = default)
+    {
+        var job = await GetSummaryAsync(id, token);
+        if (job.Result is not { } summary) return null;
+        var receipts = includeReceipts && summary.ReceiptCount.HasValue ? new List<VerifiedFile>() : null;
+        var issues = new List<PlanIssue>();
+        var count = Math.Max(includeReceipts ? summary.ReceiptCount ?? 0 : 0, summary.IssueCount);
+        for (var offset = 0; offset < count; offset += JobStore.PageSize)
+        {
+            var page = await GetVerificationPageAsync(id, offset, token);
+            receipts?.AddRange(page.Receipts);
+            issues.AddRange(page.Issues);
+        }
+        if (issues.Count != summary.IssueCount || receipts is not null && receipts.Count != summary.ReceiptCount)
+            throw new IOException("Verification data changed during retrieval. Refresh the job and try again.");
+        return new(summary.FilesVerified, summary.BytesVerified, job.Request, receipts,
+            summary.BytesCopied, issues, summary.ProviderVerified);
+    }
 
     public async Task PauseAsync(Guid id, CancellationToken token = default) =>
         await SendAsync(new("pause", id), token);
@@ -96,7 +126,7 @@ public sealed class WorkerHost(AppRuntime runtime)
         catch (IOException) { return; }
         using (lease)
         {
-            runtime.OwnedProcesses.Recover();
+            RecoverProcesses();
             var store = new JobStore(runtime.Root);
             store.RecoverInterrupted();
             while (!token.IsCancellationRequested)
@@ -114,7 +144,8 @@ public sealed class WorkerHost(AppRuntime runtime)
                     catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException)
                     { response = new(Error: ex.Message); }
                     catch (Microsoft.Data.Sqlite.SqliteException) { response = new(Error: "Worker could not read or update the job database."); }
-                    await WorkerProtocol.WriteAsync(pipe, response, timeout.Token);
+                    try { await WorkerProtocol.WriteAsync(pipe, response, timeout.Token); }
+                    catch (WorkerMessageTooLargeException ex) { await WorkerProtocol.WriteAsync(pipe, new WorkerResponse(Error: ex.Message), timeout.Token); }
                     if (request.Command == "stop" && response.Error is null) return;
                 }
                 catch (Exception ex) when (ex is IOException or JsonException or OperationCanceledException) { }
@@ -126,7 +157,10 @@ public sealed class WorkerHost(AppRuntime runtime)
     {
         lock (_gate)
         {
-            if (request.Command == "list") return new(Jobs: store.List());
+            if (request.Command == "list") return new(Page: store.ListSummaries(request.Cursor) with { ActiveJobId = _activeId == Guid.Empty ? null : _activeId });
+            if (request.Command == "summary") return new(Summary: store.GetSummary(request.Id) ?? throw new IOException("Worker job is missing."));
+            if (request.Command == "plan") return new(Plan: store.GetPlan(request.Id) ?? throw new IOException("Reviewed plan is missing."));
+            if (request.Command == "verification") return new(Verification: store.GetVerificationPage(request.Id, request.Offset));
             if (request.Command == "pause")
             {
                 if (_activeId != request.Id || _activeCancellation is null) throw new IOException("Job is not running.");
@@ -135,6 +169,7 @@ public sealed class WorkerHost(AppRuntime runtime)
             }
             if (_activeCancellation is not null) throw new IOException("A migration is already running.");
             if (request.Command == "stop") return new();
+            if (RecoverProcesses() is { } recoveryError) throw new IOException(recoveryError);
             StoredJob job;
             if (request.Command == "submit" && request.Plan is { CanStart: true } plan)
             {
@@ -145,8 +180,8 @@ public sealed class WorkerHost(AppRuntime runtime)
             }
             else if (request.Command == "resume")
             {
-                job = store.List().SingleOrDefault(item => item.Id == request.Id && item.State is JobState.Paused or JobState.Failed or JobState.Blocked)
-                    ?? throw new IOException("Only paused, blocked or failed jobs can resume.");
+                job = store.Get(request.Id) is { State: JobState.Paused or JobState.Failed or JobState.Blocked } existing
+                    ? existing : throw new IOException("Only paused, blocked or failed jobs can resume.");
             }
             else throw new IOException("Unknown command or invalid reviewed plan.");
             _activeCancellation = new();
@@ -154,6 +189,13 @@ public sealed class WorkerHost(AppRuntime runtime)
             _ = ExecuteAsync(store, job, _activeCancellation);
             return new(job.Id);
         }
+    }
+
+    private string? RecoverProcesses()
+    {
+        try { return runtime.OwnedProcesses.Recover(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        { return "Worker process ownership could not be established. New transfers are blocked until the recovery records can be read."; }
     }
 
     private async Task ExecuteAsync(JobStore store, StoredJob job, CancellationTokenSource cancellation)

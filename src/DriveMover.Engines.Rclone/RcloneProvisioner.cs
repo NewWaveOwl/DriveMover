@@ -18,6 +18,7 @@ public sealed class RcloneProvisioner(string root)
     };
     private string Tools => Path.Combine(root, "tools", Version);
     private string Binary => Path.Combine(Tools, OperatingSystem.IsWindows() ? "rclone.exe" : "rclone");
+    public string ExecutablePath => Binary;
     private string Receipt => Binary + ".sha256";
 
     public bool IsInstalled => File.Exists(Binary) && File.Exists(Receipt);

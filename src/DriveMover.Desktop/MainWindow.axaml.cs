@@ -158,6 +158,7 @@ public partial class MainWindow : Window
         await ShowInformationAsync(title, error ?? "Completed successfully.");
     }
     private void HistoryClick(object? sender, RoutedEventArgs e) => _viewModel.Navigate("History");
+    private async void LoadOlderJobsClick(object? sender, RoutedEventArgs e) => await _viewModel.LoadOlderJobsAsync();
     private async void DetailsClick(object? sender, RoutedEventArgs e)
     {
         if (_viewModel.CurrentJob is { } job) await ShowJobDetailsAsync(job);
@@ -188,6 +189,7 @@ public partial class MainWindow : Window
     }
     private async Task ShowJobDetailsAsync(JobViewModel job)
     {
+        await _viewModel.LoadJobDetailsAsync(job);
         if (!job.CanCleanup || _viewModel.Preview || _viewModel.IsBusy)
         {
             await ShowInformationAsync("Migration details", MainViewModel.DescribeJob(job));

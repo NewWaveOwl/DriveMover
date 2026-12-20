@@ -9,6 +9,14 @@ public sealed record CloudConnection(string Name, string Provider, string Scope)
         Provider == "drive" ? "Google" : "Yandex", Provider == "drive" ? "GD" : "YD", false, true);
 }
 
+internal sealed class CloudAccess(string token, string rootId, bool appFolder, DateTimeOffset expiresAt)
+{
+    public string Token { get; } = token;
+    public string RootId { get; } = rootId;
+    public bool AppFolder { get; } = appFolder;
+    public DateTimeOffset ExpiresAt { get; } = expiresAt;
+}
+
 public sealed class CloudConnections(IRcloneRunner runner, string configPath)
 {
     private static readonly HashSet<string> SafeKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -112,8 +120,34 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
 
     public async Task<CloudConnection> RequireAsync(string name, CancellationToken token)
     {
+        if (!RemoteLocation.ValidName(name)) throw new ArgumentException("Invalid or ambiguous Rclone connection name.");
         return (await ListAsync(token)).SingleOrDefault(remote => remote.Name == name)
             ?? throw new IOException("Cloud connection is missing. Connect the account first.");
+    }
+
+    internal async Task<CloudAccess> AccessAsync(CloudConnection remote, CancellationToken token)
+    {
+        // Rclone owns token refresh and configuration. The access token stays in process memory,
+        // and is only used against the fixed provider API endpoint by the create-only publisher.
+        var response = await runner.RunAsync(["config", "dump"], token);
+        response.RequireSuccess();
+        if (!ReadConnections(response.Output).Contains(remote)) throw new IOException("Cloud connection changed since review.");
+        using var document = JsonDocument.Parse(response.Output);
+        var config = document.RootElement.GetProperty(remote.Name);
+        try
+        {
+            using var oauth = JsonDocument.Parse(config.GetProperty("token").GetString() ?? "{}");
+            var access = oauth.RootElement.GetProperty("access_token").GetString();
+            if (string.IsNullOrWhiteSpace(access) || access.Any(char.IsControl)) throw new RcloneException(RcloneFailure.Authentication);
+            var root = config.TryGetProperty("root_folder_id", out var folder) ? folder.GetString() : null;
+            if (string.IsNullOrWhiteSpace(root) && config.TryGetProperty("team_drive", out var drive)) root = drive.GetString();
+            var app = config.TryGetProperty("app_folder", out var appValue) && bool.TryParse(appValue.GetString(), out var appFolder) && appFolder;
+            var expiry = oauth.RootElement.TryGetProperty("expiry", out var value) && DateTimeOffset.TryParse(value.GetString(), out var at)
+                ? at : DateTimeOffset.UtcNow.AddMinutes(5);
+            return new(access, string.IsNullOrWhiteSpace(root) ? "root" : root, app, expiry);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        { throw new RcloneException(RcloneFailure.Authentication); }
     }
 
     // Import a dedicated, explicitly selected config. Inspect its data without executing its backends.

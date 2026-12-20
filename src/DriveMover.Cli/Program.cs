@@ -42,8 +42,26 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "pause"
             case ["connections", "export", var path]:
                 await runtime.Connections.ExportAsync(path, cts.Token); break;
             case ["jobs"]:
-                foreach (var job in await runtime.Worker.ListAsync(cts.Token))
-                    Console.WriteLine($"{job.Id}\t{job.State}\t{job.Progress.Percent:F1}%\t{job.Progress.VerifiedFiles}/{job.Progress.TotalFiles}\t{job.Error}");
+                long? cursor = null;
+                do
+                {
+                    var page = await runtime.Worker.ListPageAsync(cursor, cts.Token);
+                    foreach (var job in page.Jobs)
+                        Console.WriteLine($"{job.Id}\t{job.State}\t{job.Progress.Percent:F1}%\t{job.Progress.VerifiedFiles}/{job.Progress.TotalFiles}\t{job.Error}");
+                    cursor = page.NextCursor;
+                } while (cursor.HasValue);
+                break;
+            case ["jobs", "detail", var id] when Guid.TryParse(id, out var detailId):
+                var detail = await runtime.Worker.GetSummaryAsync(detailId, cts.Token);
+                var reviewed = await runtime.Worker.GetPlanAsync(detailId, cts.Token);
+                Console.WriteLine($"{detail.Id}\t{detail.State}\t{detail.Request.SourcePath} → {detail.Request.DestinationPath}\nReviewed files: {reviewed.Files.Count:N0}; verified: {detail.Result?.FilesVerified ?? 0:N0}");
+                for (var offset = 0; offset < (detail.Result?.IssueCount ?? 0); offset += JobStore.PageSize)
+                    foreach (var issue in (await runtime.Worker.GetVerificationPageAsync(detailId, offset, cts.Token)).Issues)
+                        Console.Error.WriteLine($"{issue.Path}: {issue.Message}");
+                break;
+            case ["jobs", "plan", var id] when Guid.TryParse(id, out var planId):
+                var storedPlan = await runtime.Worker.GetPlanAsync(planId, cts.Token);
+                Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(storedPlan, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
                 break;
             case ["pause", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.PauseAsync(jobId, cts.Token); break;
@@ -92,12 +110,12 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
         var jobId = await worker.SubmitAsync(plan, cts.Token);
         Console.WriteLine($"Worker job: {jobId}");
         if (args.Contains("--detach")) return 0;
-        StoredJob job;
+        JobSummary job;
         try
         {
             do
             {
-                job = (await worker.ListAsync(cts.Token)).Single(item => item.Id == jobId);
+                job = await worker.GetSummaryAsync(jobId, cts.Token);
                 Console.WriteLine($"{job.State} · {job.Progress.Phase}: {job.Progress.Percent:F1}% · {job.Progress.VerifiedFiles}/{job.Progress.TotalFiles} verified");
                 if (job.State is JobState.Queued or JobState.Running) await Task.Delay(1000, cts.Token);
             } while (job.State is JobState.Queued or JobState.Running);
@@ -110,7 +128,9 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
         if (job.Result is not { } result) { Console.Error.WriteLine(job.Error ?? job.State.ToString()); return 1; }
         Console.WriteLine($"{(result.ProviderVerified ? "Provider hash" : "Filesystem")} verified {result.FilesVerified} files ({result.BytesVerified:N0} bytes). Originals preserved.");
         if (!result.ProviderVerified) Console.WriteLine("Cloud-provider upload completion requires independent confirmation.");
-        foreach (var issue in result.VerificationIssues ?? []) Console.Error.WriteLine($"{issue.Path}: {issue.Message}");
+        for (var offset = 0; offset < result.IssueCount; offset += JobStore.PageSize)
+            foreach (var issue in (await worker.GetVerificationPageAsync(jobId, offset, cts.Token)).Issues)
+                Console.Error.WriteLine($"{issue.Path}: {issue.Message}");
         if (job.State == JobState.Unverified) return 1;
         if (request.Action == MigrationAction.MoveAfterVerification && !Console.IsInputRedirected)
         {
@@ -120,7 +140,9 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
                 Console.WriteLine("Source deletion may be permanent. Type DELETE to confirm removal of verified source files:");
                 if (Console.ReadLine() == "DELETE")
                 {
-                    var cleanup = await native.CleanupAsync(result, "DELETE", true, cts.Token);
+                    var receipts = await worker.GetResultAsync(jobId, includeReceipts: true, cts.Token)
+                        ?? throw new IOException("Verification receipts are missing.");
+                    var cleanup = await native.CleanupAsync(receipts, "DELETE", true, cts.Token);
                     Console.WriteLine($"Cleanup removed {cleanup.DeletedFiles} files; {cleanup.AlreadyAbsentFiles} were already absent.");
                     foreach (var issue in cleanup.Issues) Console.Error.WriteLine($"{issue.Path}: {issue.Message}");
                     return cleanup.Issues.Count == 0 ? 0 : 1;
@@ -149,7 +171,7 @@ DriveMover CLI — local and direct cloud migration
   connections connect <name> drive <drive.readonly|drive.file|drive>
   connections connect <name> yandex
   connections import <config> | export <encrypted-config>
-  jobs | pause <job-id> | resume <job-id> | worker stop
+  jobs | jobs detail <job-id> | jobs plan <job-id> | pause <job-id> | resume <job-id> | worker stop
   plan <source> <existing-destination-folder> [options]
   copy <source> <existing-destination-folder> [buffer-MiB] [options]
 

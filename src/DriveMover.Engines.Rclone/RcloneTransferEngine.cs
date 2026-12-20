@@ -5,13 +5,17 @@ using DriveMover.Domain;
 
 namespace DriveMover.Engines.Rclone;
 
-public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections connections) : ITransferEngine
+public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections connections, ICloudPublisher publisher) : ITransferEngine
 {
     public EnginePreference Kind => EnginePreference.Rclone;
     public bool SupportsZeroLocalFileCopies => true;
 
     private sealed record Entry(string Path, long Size, DateTime ModTime, bool IsDir,
         Dictionary<string, string>? Hashes, string? MimeType);
+    private sealed class DuplicateRemotePathException(string path) : IOException("Remote contains duplicate paths. Resolve duplicate names before migration.")
+    {
+        public string RemotePath { get; } = path;
+    }
 
     private static bool Under(string path, string root) => path == root || path.StartsWith(root + "/", StringComparison.Ordinal);
 
@@ -37,7 +41,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         foreach (var entry in entries)
         {
             if (!RemoteLocation.ValidRelative(entry.Path)) throw new IOException("Remote contains a path that cannot be safely transferred.");
-            if (!result.TryAdd(entry.Path, entry)) throw new IOException("Remote contains duplicate paths. Resolve duplicate names before migration.");
+            if (!result.TryAdd(entry.Path, entry)) throw new DuplicateRemotePathException(entry.Path);
         }
         return result;
     }
@@ -73,6 +77,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var directories = new List<string>();
         var issues = new List<PlanIssue>();
         var skipped = 0;
+        if (!CloudPublisher.CanPublishPath(destination.Folder))
+            issues.Add(new(destination.ToString(), "Destination path uses provider-specific filename encoding that cannot be published safely."));
         foreach (var entry in sourceEntries.Values.OrderBy(entry => entry.Path, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -83,18 +89,26 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             destinationEntries.TryGetValue(entry.Path, out var existing);
             if (entry.IsDir)
             {
+                if (!CloudPublisher.CanPublishPath(entry.Path))
+                    issues.Add(new(entry.Path, "Provider-specific folder name encoding requires a separate migration."));
                 if (existing is { IsDir: false }) issues.Add(new(entry.Path, "A destination file conflicts with a source folder."));
                 directories.Add(destination.Child(entry.Path).ToString());
                 continue;
             }
             if ((!string.IsNullOrWhiteSpace(filter.Include) && !Matches(filter.Include, entry.Path)) ||
                 (!string.IsNullOrWhiteSpace(filter.Extensions) && !Split(filter.Extensions).Any(ext =>
-                    ext.TrimStart('.').Equals(Path.GetExtension(entry.Path).TrimStart('.'), StringComparison.OrdinalIgnoreCase))) ||
-                entry.Size < filter.MinimumBytes || entry.Size > filter.MaximumBytes)
+                    ext.TrimStart('.').Equals(Path.GetExtension(entry.Path).TrimStart('.'), StringComparison.OrdinalIgnoreCase))))
             { skipped++; continue; }
             if (entry.Size < 0 || (entry.MimeType?.StartsWith("application/vnd.google-apps.", StringComparison.Ordinal) ?? false))
             {
                 issues.Add(new(entry.Path, "Provider-native document or unknown size requires a separate export strategy."));
+                continue;
+            }
+            if (entry.Size < filter.MinimumBytes || entry.Size > filter.MaximumBytes)
+            { skipped++; continue; }
+            if (!CloudPublisher.CanPublishPath(entry.Path))
+            {
+                issues.Add(new(entry.Path, "Provider-specific filename encoding requires a separate migration."));
                 continue;
             }
             var common = CommonHash(entry.Hashes, existing?.Hashes);
@@ -139,38 +153,56 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new IOException("Remote selection or destination changed since review. Review a new migration plan.");
         var source = RemoteLocation.Parse(fresh.Request.SourcePath);
         var destination = RemoteLocation.Parse(fresh.Request.DestinationPath);
+        var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
         var pending = fresh.Files.Where(file => file.Disposition == FileDisposition.Copy).ToArray();
         var alreadyVerified = fresh.Files.Where(file => file.Disposition == FileDisposition.Identical).Sum(file => file.Length);
         long copied = 0;
         void Report(MigrationPhase phase, long bytes, int verified = 0) =>
             progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied));
         Report(MigrationPhase.Copying, alreadyVerified, fresh.IdenticalFiles);
-        // Only reviewed paths are passed to Rclone. No filesystem cache, local target, or manifest file.
-        if (pending.Length > 0)
-        {
-            var chunk = fresh.Request.BufferMiB >= 8 ? 8 : fresh.Request.BufferMiB >= 4 ? 4 : fresh.Request.BufferMiB >= 2 ? 2 : 1;
-            var args = new[] { "copy", source.Argument, destination.Argument, "--files-from-raw", "-",
-                "--ignore-existing", "--immutable", "--checksum", "--no-update-modtime",
-                "--buffer-size", "0", "--drive-chunk-size", $"{chunk}M", "--max-buffer-memory", $"{fresh.Request.MemoryBudgetMiB}M",
-                "--transfers", fresh.EffectiveParallelTransfers.ToString(), "--checkers", fresh.EffectiveParallelTransfers.ToString(),
-                "--multi-thread-streams", "0", "--retries", "1", "--low-level-retries", "3", "--stats", "0",
-                "--drive-stop-on-upload-limit", "--drive-stop-on-download-limit" };
-            var input = string.Join('\n', pending.Select(file => file.RelativePath)) + "\n";
-            var result = await RetryAsync(args, cancellationToken, input, bytes =>
-            {
-                copied = Math.Max(copied, bytes);
-                Report(MigrationPhase.Copying, Math.Min(plan.TotalBytes, alreadyVerified + copied), fresh.IdenticalFiles);
-            }, () => Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles));
-            result.RequireSuccess();
-            copied = pending.Sum(file => file.Length);
-        }
+        // Directories are created without replacing objects, before provider-native create-only publication.
         (await RetryAsync(["mkdir", destination.Argument], cancellationToken)).RequireSuccess();
-        foreach (var folder in fresh.DestinationDirectories)
+        foreach (var folder in fresh.DestinationDirectories.OrderBy(path => path.Length))
             (await RetryAsync(["mkdir", RemoteLocation.Parse(folder).Argument], cancellationToken)).RequireSuccess();
 
+        var chunk = fresh.Request.BufferMiB >= 8 ? 8 : fresh.Request.BufferMiB >= 4 ? 4 : fresh.Request.BufferMiB >= 2 ? 2 : 1;
+        var progressLock = new object();
+        await Parallel.ForEachAsync(pending, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = fresh.EffectiveParallelTransfers, CancellationToken = cancellationToken
+        }, async (file, token) =>
+        {
+            long fileBytes = 0;
+            void OnProgress(long bytes)
+            {
+                lock (progressLock)
+                {
+                    var latest = Math.Clamp(bytes, fileBytes, file.Length);
+                    copied += latest - fileBytes;
+                    fileBytes = latest;
+                    Report(MigrationPhase.Copying, Math.Min(plan.TotalBytes, alreadyVerified + copied), fresh.IdenticalFiles);
+                }
+            }
+            await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
+            {
+                lock (progressLock) Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
+            }, token);
+            OnProgress(file.Length);
+        });
+
         Report(MigrationPhase.Verifying, plan.TotalBytes);
-        var afterSource = await ListAsync(source, false, cancellationToken);
-        var afterDestination = await ListAsync(destination, false, cancellationToken);
+        Dictionary<string, Entry> afterSource, afterDestination;
+        try
+        {
+            afterSource = await ListAsync(source, false, cancellationToken);
+            afterDestination = await ListAsync(destination, false, cancellationToken);
+        }
+        catch (DuplicateRemotePathException ex)
+        {
+            Report(MigrationPhase.Unverified, plan.TotalBytes);
+            return new(0, 0, fresh.Request, BytesCopied: copied, VerificationIssues:
+                [new(ex.RemotePath, "Duplicate provider paths prevent verification. Both objects were preserved.")], ProviderVerified: true);
+        }
         var issues = new List<PlanIssue>();
         var verified = 0;
         long verifiedBytes = 0;

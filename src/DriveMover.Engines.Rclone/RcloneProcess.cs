@@ -6,10 +6,11 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using DriveMover.Domain;
 
 namespace DriveMover.Engines.Rclone;
 
-public enum RcloneFailure { None, Missing, Authentication, RateLimited, Quota, Transient, Permanent }
+public enum RcloneFailure { None, Missing, Authentication, RateLimited, Quota, Transient, Permanent, Conflict }
 
 public sealed record RcloneResponse(int ExitCode, string Output, RcloneFailure Failure, TimeSpan? RetryAfter = null)
 {
@@ -19,15 +20,16 @@ public sealed record RcloneResponse(int ExitCode, string Output, RcloneFailure F
     }
 }
 
-public sealed class RcloneException(RcloneFailure failure, TimeSpan? retryAfter = null) : IOException(failure switch
+public sealed class RcloneException(RcloneFailure failure, TimeSpan? retryAfter = null, string? context = null) : IOException((failure switch
 {
     RcloneFailure.Missing => "Remote folder was not found.",
     RcloneFailure.Authentication => "Cloud authorization failed or expired. Reconnect the cloud account.",
     RcloneFailure.RateLimited => "Provider rate limit reached.",
     RcloneFailure.Quota => "Cloud storage or daily transfer quota reached. Retry after quota is available.",
     RcloneFailure.Transient => "Temporary cloud or network failure.",
+    RcloneFailure.Conflict => "The destination changed during publication. Existing cloud content was preserved.",
     _ => "Rclone could not complete the operation. Check the connection and route."
-})
+}) + (context is null ? "" : " " + context))
 {
     public RcloneFailure Failure { get; } = failure;
     public TimeSpan? RetryAfter { get; } = retryAfter;
@@ -37,13 +39,13 @@ public interface IRcloneRunner
 {
     Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
         string? input = null, Action<long>? transferred = null);
+    Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token);
 }
 
 public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPath, OwnedProcesses? owned = null) : IRcloneRunner
 {
     public RcloneProcess WithConfig(string path) => new(provisioner, path, owned);
-    public async Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
-        string? input = null, Action<long>? transferred = null)
+    private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args)
     {
         var start = new ProcessStartInfo(provisioner.Resolve())
         {
@@ -59,30 +61,59 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
         start.ArgumentList.Add("--ask-password=false");
         start.ArgumentList.Add("--use-json-log");
         foreach (var arg in args) start.ArgumentList.Add(arg);
-        HttpClient? rc = null;
-        if (transferred is not null)
-        {
-            using var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            listener.Stop();
-            var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            start.Environment["RCLONE_RC_USER"] = "drivemover";
-            start.Environment["RCLONE_RC_PASS"] = password;
-            start.ArgumentList.Add("--rc");
-            start.ArgumentList.Add("--rc-addr");
-            start.ArgumentList.Add($"127.0.0.1:{port}");
-            rc = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
-                { BaseAddress = new Uri($"http://127.0.0.1:{port}/"), Timeout = TimeSpan.FromSeconds(2) };
-            rc.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-                Convert.ToBase64String(Encoding.UTF8.GetBytes($"drivemover:{password}")));
-        }
+        return start;
+    }
 
+    public async Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token)
+    {
+        var start = CreateStartInfo(["cat", source.Argument, "--buffer-size", "0", "--multi-thread-streams", "0",
+            "--retries", "1", "--low-level-retries", "3", "--drive-stop-on-download-limit"]);
+        using var rc = ConfigureRemoteControl(start);
+        var launch = owned?.BeginLaunch();
+        using var process = Process.Start(start) ?? throw new IOException("Could not start Rclone.");
+        using var ownership = owned?.Register(process, start.FileName);
+        launch?.ConfirmRegistered();
+        using var registration = token.Register(() =>
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+        });
+        var stderr = process.StandardError.ReadToEndAsync();
+        process.StandardInput.Close();
+        try
+        {
+            await consume(process.StandardOutput.BaseStream, token);
+            await process.WaitForExitAsync(token);
+            var errors = await stderr;
+            if (process.ExitCode != 0) throw new RcloneException(Classify(process.ExitCode, errors));
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                // Prefer Rclone's authenticated quit command when the consumer fails.
+                // Cancellation still kills the child promptly to unblock a pending pipe read.
+                try { using var ignored = await rc.PostAsync("core/quit", null); }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException) { }
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+        }
+    }
+
+    public async Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
+        string? input = null, Action<long>? transferred = null)
+    {
+        var start = CreateStartInfo(args);
+        var rc = transferred is null ? null : ConfigureRemoteControl(start);
+
+        var launch = owned?.BeginLaunch();
         using (rc)
         using (var process = Process.Start(start) ?? throw new IOException("Could not start Rclone."))
         using (var ownership = owned?.Register(process, start.FileName))
         using (var monitor = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
+            launch?.ConfirmRegistered();
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
             var polling = rc is null ? Task.CompletedTask : PollAsync(rc, transferred!, monitor.Token);
@@ -110,6 +141,25 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
                 if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
             }
         }
+    }
+
+    private static HttpClient ConfigureRemoteControl(ProcessStartInfo start)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        start.Environment["RCLONE_RC_USER"] = "drivemover";
+        start.Environment["RCLONE_RC_PASS"] = password;
+        start.ArgumentList.Add("--rc");
+        start.ArgumentList.Add("--rc-addr");
+        start.ArgumentList.Add($"127.0.0.1:{port}");
+        var rc = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+            { BaseAddress = new Uri($"http://127.0.0.1:{port}/"), Timeout = TimeSpan.FromSeconds(2) };
+        rc.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+            Convert.ToBase64String(Encoding.UTF8.GetBytes($"drivemover:{password}")));
+        return rc;
     }
 
     private static async Task PollAsync(HttpClient client, Action<long> report, CancellationToken token)
