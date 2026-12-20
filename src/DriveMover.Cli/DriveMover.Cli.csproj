@@ -1,0 +1,17 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\DriveMover.Application\DriveMover.Application.csproj" />
+    <ProjectReference Include="..\DriveMover.Domain\DriveMover.Domain.csproj" />
+    <ProjectReference Include="..\DriveMover.Infrastructure\DriveMover.Infrastructure.csproj" />
+    <ProjectReference Include="..\DriveMover.Engines.Native\DriveMover.Engines.Native.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>

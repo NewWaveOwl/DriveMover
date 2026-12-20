@@ -1,0 +1,320 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="DriveMover.Desktop.MainWindow"
+        Title="DriveMover" Width="1440" Height="900" MinWidth="1024" MinHeight="720"
+        WindowDecorations="None">
+  <Grid RowDefinitions="44,*,38">
+    <Border Grid.Row="0" Background="{StaticResource PanelBrush}">
+      <Grid ColumnDefinitions="*,Auto" Margin="22,0,0,0">
+        <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center" PointerPressed="TitleBarPressed">
+          <Border Width="10" Height="22" CornerRadius="3" Background="{StaticResource PurpleBrush}" />
+          <TextBlock Text="DriveMover" FontSize="17" />
+          <TextBlock Classes="muted" FontSize="12" Text="{Binding Page, StringFormat='/ {0}'}" />
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal">
+          <Button Classes="chrome" AutomationProperties.Name="Minimize" Click="MinimizeClick">—</Button>
+          <Button Classes="chrome" AutomationProperties.Name="Maximize or restore" Click="MaximizeClick">□</Button>
+          <Button Classes="chrome" AutomationProperties.Name="Close" Click="CloseClick">×</Button>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Row="1" ColumnDefinitions="232,*">
+      <Border Grid.Column="0" Background="{StaticResource SidebarBrush}">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="16" Spacing="8">
+            <TextBlock Classes="caption" Text="WORKSPACE" />
+            <ItemsControl ItemsSource="{Binding Navigation}">
+              <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Button Classes="nav" Classes.active="{Binding IsActive}" Tag="{Binding Title}" Click="NavigateClick" Content="{Binding Title}" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <Border Height="28" />
+            <Border Height="1" Background="#B9BEA0" />
+            <TextBlock Classes="caption" Text="CONNECTED DRIVES" />
+            <ItemsControl ItemsSource="{Binding Drives}">
+              <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Classes="card" Padding="10" MinHeight="60" ToolTip.Tip="{Binding Path}">
+                    <Grid ColumnDefinitions="42,*" ColumnSpacing="10">
+                      <Border Width="40" Height="40" CornerRadius="7" Background="{Binding Accent}">
+                        <TextBlock Text="{Binding Initials}" HorizontalAlignment="Center" FontSize="14" />
+                      </Border>
+                      <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                        <TextBlock Text="{Binding Name}" FontSize="13" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="caption" FontSize="10" Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <Button Classes="outline" HorizontalAlignment="Stretch" Content="Add connection" Click="AddConnectionClick" IsEnabled="{Binding !Preview}"/>
+          </StackPanel>
+        </ScrollViewer>
+      </Border>
+      <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="26" Spacing="14">
+          <StackPanel IsVisible="{Binding ShowDashboard}" Spacing="14">
+            <Grid ColumnDefinitions="*,Auto" MinHeight="62">
+              <StackPanel VerticalAlignment="Center" Spacing="6">
+                <TextBlock Text="{Binding Page}" FontSize="32" />
+                <TextBlock Classes="muted" Text="Monitor your cloud-to-cloud migrations." FontSize="13" />
+              </StackPanel>
+              <Button Grid.Column="1" Classes="primary" Content="+ New migration" Width="190" VerticalAlignment="Center" Click="NewMigrationClick" IsEnabled="{Binding CanStart}" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="12">
+              <Border Grid.Column="0" Classes="card" Padding="16" MinHeight="110">
+                <StackPanel Spacing="7">
+                  <TextBlock Classes="muted" Text="Active migrations" FontSize="13" />
+                  <TextBlock Text="{Binding ActiveCount}" FontSize="29" />
+                  <TextBlock Classes="caption" Text="{Binding ActiveSummary}" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="1" Classes="card" Padding="16" MinHeight="110">
+                <StackPanel Spacing="7">
+                  <TextBlock Classes="muted" Text="Transferred" FontSize="13" />
+                  <TextBlock Text="{Binding TransferAmount}" FontSize="29" Foreground="{StaticResource PurpleBrush}" />
+                  <TextBlock Classes="caption" Text="{Binding TransferTotal}" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2" Classes="card" Padding="16" MinHeight="110">
+                <StackPanel Spacing="7">
+                  <TextBlock Classes="muted" Text="Current speed" FontSize="13" />
+                  <TextBlock Text="{Binding CurrentSpeed}" FontSize="29" Foreground="{StaticResource BlueTextBrush}" />
+                  <TextBlock Classes="caption" Text="Latest transfer report" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="3" Classes="card" Padding="16" MinHeight="110">
+                <StackPanel Spacing="7">
+                  <TextBlock Classes="muted" Text="Verified files" FontSize="13" />
+                  <TextBlock Text="{Binding VerifiedFiles}" FontSize="29" />
+                  <TextBlock Classes="caption" Text="Checksum verified" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <Grid ColumnDefinitions="1.875*,1*" ColumnSpacing="12">
+              <Border Grid.Column="0" Classes="card" Padding="18" MinHeight="298">
+                <StackPanel Spacing="12">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Classes="section" Text="Active migration" />
+                    <Border Grid.Column="1" Background="{StaticResource SidebarBrush}" CornerRadius="14" Padding="12,6" MinWidth="104">
+                      <TextBlock Text="{Binding MigrationStatus}" FontSize="12" HorizontalAlignment="Center" />
+                    </Border>
+                  </Grid>
+                  <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="16">
+                    <Border Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="12" MinHeight="74">
+                      <Grid ColumnDefinitions="42,*" ColumnSpacing="12">
+                        <Border Width="42" Height="42" CornerRadius="8" Background="{StaticResource OrangeBrush}">
+                          <TextBlock Text="{Binding SourceInitials}" HorizontalAlignment="Center" FontSize="16" />
+                        </Border>
+                        <StackPanel Grid.Column="1" Spacing="5" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding SourceName}" FontSize="15" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Classes="caption" Text="{Binding SourceCaption}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </Grid>
+                    </Border>
+                    <TextBlock Grid.Column="1" Text="→" FontSize="30" Foreground="{StaticResource PurpleBrush}" VerticalAlignment="Center" />
+                    <Border Grid.Column="2" Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="12" MinHeight="74">
+                      <Grid ColumnDefinitions="42,*" ColumnSpacing="12">
+                        <Border Width="42" Height="42" CornerRadius="8" Background="{StaticResource BlueBrush}">
+                          <TextBlock Text="{Binding DestinationInitials}" HorizontalAlignment="Center" FontSize="16" />
+                        </Border>
+                        <StackPanel Grid.Column="1" Spacing="5" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding DestinationName}" FontSize="15" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Classes="caption" Text="{Binding DestinationCaption}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </Grid>
+                    </Border>
+                  </Grid>
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="{Binding ProgressAmount}" FontSize="20" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="1" Text="{Binding ProgressLabel}" FontSize="20" Foreground="{StaticResource PurpleBrush}" />
+                  </Grid>
+                  <ProgressBar Classes="migration" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" />
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBlock Classes="caption" Text="{Binding TransferEstimate}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="1" Classes="caption" Text="{Binding FileCount}" />
+                  </Grid>
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <StackPanel Spacing="4" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding EngineSummary}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding ZeroSummary}" FontSize="11" Foreground="{StaticResource PurpleBrush}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                      <Button Classes="outline" Content="Details" Width="108" Click="DetailsClick" />
+                      <Button Classes="lime" Content="{Binding ActionLabel}" Width="146" Click="CurrentActionClick" />
+                    </StackPanel>
+                  </Grid>
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="1" Classes="card" Padding="18" MinHeight="298">
+                <StackPanel Spacing="12">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Classes="section" Text="Connections" />
+                    <TextBlock Grid.Column="1" Text="{Binding ConnectionsSummary}" Foreground="{StaticResource GreenTextBrush}" FontSize="12" />
+                  </Grid>
+                  <ItemsControl ItemsSource="{Binding Drives}" MaxHeight="150">
+                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="10" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate>
+                        <Border Background="{StaticResource SubtleBrush}" Padding="12" CornerRadius="8" MinHeight="64" ToolTip.Tip="{Binding Path}">
+                          <Grid ColumnDefinitions="42,*" ColumnSpacing="12">
+                            <Border Width="42" Height="42" Background="{Binding Accent}" CornerRadius="8">
+                              <TextBlock Text="{Binding Initials}" HorizontalAlignment="Center" />
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                              <TextBlock Text="{Binding Name}" FontSize="15" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding Subtitle}" Classes="caption" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                          </Grid>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <Border Height="1" Background="{StaticResource StrokeBrush}" />
+                  <TextBlock Text="{Binding StorageHeading}" FontSize="13" Foreground="{StaticResource GreenTextBrush}" />
+                  <TextBlock Text="{Binding StorageDescription}" Classes="caption" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <Border Classes="card" Padding="16" MinHeight="242">
+              <StackPanel Spacing="7">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="{Binding QueueHeading}" Classes="section" />
+                  <Button Grid.Column="1" Classes="link" Content="Open history →" Click="HistoryClick" />
+                </Grid>
+                <Grid ColumnDefinitions="2.5*,1*,1.45*,1.1*,1*,0.9*" ColumnSpacing="10" Margin="12,4">
+                  <TextBlock Classes="caption" Text="Migration" />
+                  <TextBlock Grid.Column="1" Classes="caption" Text="Engine" />
+                  <TextBlock Grid.Column="2" Classes="caption" Text="Progress" />
+                  <TextBlock Grid.Column="3" Classes="caption" Text="Speed" />
+                  <TextBlock Grid.Column="4" Classes="caption" Text="State" />
+                  <TextBlock Grid.Column="5" Classes="caption" Text="Action" />
+                </Grid>
+                <ItemsControl ItemsSource="{Binding DisplayJobs}">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><StackPanel Spacing="6" /></ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border Classes="card" Padding="12,4" CornerRadius="6" MinHeight="48">
+                        <Grid ColumnDefinitions="2.5*,1*,1.45*,1.1*,1*,0.9*" ColumnSpacing="10">
+                          <TextBlock Text="{Binding MigrationName}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="1" Text="{Binding Engine}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="2" Text="{Binding Amount}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="3" Text="{Binding Speed}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="4" Text="{Binding Status}" Foreground="{StaticResource GreenTextBrush}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <Button Grid.Column="5" Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" HorizontalAlignment="Left" />
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <Border IsVisible="{Binding !HasJobs}" Background="{StaticResource SubtleBrush}" CornerRadius="6" Padding="15" MinHeight="90">
+                  <StackPanel Spacing="8" VerticalAlignment="Center">
+                    <TextBlock Text="No migrations in this view yet." FontSize="14" />
+                    <TextBlock Classes="caption" Text="Create a copy job to begin. Verified results will appear here." TextWrapping="Wrap" />
+                    <Button Classes="link" HorizontalAlignment="Left" Content="+ New migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}" />
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <StackPanel IsVisible="{Binding ShowConnections}" Spacing="18">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Spacing="8">
+                <TextBlock Text="Connections" FontSize="32" />
+                <TextBlock Classes="muted" Text="Detected mounted drives and manually added local folders." />
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10">
+                <Button Classes="outline" Content="Refresh" Click="RefreshClick" IsEnabled="{Binding !Preview}" />
+                <Button Classes="primary" Content="Add folder" Click="AddConnectionClick" IsEnabled="{Binding !Preview}" />
+              </StackPanel>
+            </Grid>
+            <ItemsControl ItemsSource="{Binding Drives}">
+              <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="12" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Classes="card" Padding="16">
+                    <Grid ColumnDefinitions="42,*,Auto" ColumnSpacing="14">
+                      <Border Background="{Binding Accent}" Height="42" Width="42" CornerRadius="8"><TextBlock Text="{Binding Initials}" HorizontalAlignment="Center" /></Border>
+                      <StackPanel Grid.Column="1" Spacing="5">
+                        <TextBlock Text="{Binding Name}" FontSize="17" />
+                        <TextBlock Classes="caption" Text="{Binding Path}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Classes="muted" Text="{Binding Subtitle}" FontSize="12" />
+                      </StackPanel>
+                      <Button Grid.Column="2" Classes="outline" Content="Browse" Tag="{Binding Path}" Click="BrowseDriveClick" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <Border Classes="card" Padding="18">
+              <TextBlock Text="Provider authorization and direct cloud connections are scheduled for the Rclone milestone." TextWrapping="Wrap" />
+            </Border>
+          </StackPanel>
+
+          <StackPanel IsVisible="{Binding ShowExplorer}" Spacing="16">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Spacing="8">
+                <TextBlock Text="File explorer" FontSize="32" />
+                <TextBlock Classes="muted" Text="{Binding ExplorerPath}" TextWrapping="Wrap" />
+              </StackPanel>
+              <Button Grid.Column="1" Classes="primary" Content="Choose folder" Click="ChooseExplorerFolderClick" IsEnabled="{Binding !Preview}" />
+            </Grid>
+            <Border Classes="card" Padding="16">
+              <ItemsControl ItemsSource="{Binding ExplorerEntries}">
+                <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <Grid ColumnDefinitions="*,120,120" MinHeight="36">
+                      <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Kind}" />
+                      <TextBlock Grid.Column="2" Text="{Binding Size}" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </Border>
+          </StackPanel>
+
+          <StackPanel IsVisible="{Binding ShowSettings}" Spacing="16">
+            <TextBlock Text="Settings" FontSize="32" />
+            <TextBlock Classes="muted" Text="Defaults for new migrations during this application session." />
+            <Border Classes="card" Padding="20">
+              <StackPanel Spacing="18">
+                <TextBlock Classes="section" Text="Transfer preferences" />
+                <Grid ColumnDefinitions="*,220">
+                  <StackPanel Spacing="4"><TextBlock Text="Transfer engine" /><TextBlock Classes="caption" Text="Automatic currently selects the native engine for filesystem routes." TextWrapping="Wrap" /></StackPanel>
+                  <ComboBox Grid.Column="1" ItemsSource="{Binding EngineChoices}" SelectedItem="{Binding DefaultEngine, Mode=TwoWay}" />
+                </Grid>
+                <Grid ColumnDefinitions="*,220">
+                  <StackPanel Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><TextBlock Classes="caption" Text="Reusable memory per transfer." /></StackPanel>
+                  <ComboBox Grid.Column="1" ItemsSource="{Binding BufferChoices}" SelectedItem="{Binding DefaultBufferMiB, Mode=TwoWay}" />
+                </Grid>
+                <CheckBox Content="Zero Local File Copies" IsChecked="{Binding DefaultZeroCopies, Mode=TwoWay}" />
+                <TextBlock Classes="muted" Text="Direct-cloud streaming is planned. The native engine will refuse a zero-copy request." TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
+
+    <Border Grid.Row="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource StrokeBrush}" BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto" Margin="22,0">
+        <TextBlock Classes="caption" Text="{Binding Notice}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Notice}" />
+        <TextBlock Grid.Column="1" Text="{Binding FooterState}" FontSize="11" Foreground="{StaticResource GreenTextBrush}" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

@@ -1,0 +1,36 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="DriveMover.Desktop.MigrationDialog"
+        Title="Create a migration" Width="700" Height="520" CanResize="False"
+        WindowStartupLocation="CenterOwner">
+  <StackPanel Margin="24" Spacing="16">
+    <TextBlock Text="Create a migration" FontSize="26" />
+    <TextBlock Classes="muted" Text="Copy files between local folders or mounted cloud drives." TextWrapping="Wrap" />
+    <TextBlock Text="Source" />
+    <Grid ColumnDefinitions="*,110,90" ColumnSpacing="8">
+      <TextBox x:Name="SourceBox" PlaceholderText="Source folder or file" />
+      <Button Grid.Column="1" Classes="outline" Content="Folder" Click="BrowseSourceClick" />
+      <Button Grid.Column="2" Classes="outline" Content="File" Click="BrowseFileClick" />
+    </Grid>
+    <TextBlock Text="Destination folder" />
+    <Grid ColumnDefinitions="*,110" ColumnSpacing="8">
+      <TextBox x:Name="DestinationBox" PlaceholderText="Existing destination folder" />
+      <Button Grid.Column="1" Classes="outline" Content="Browse" Click="BrowseDestinationClick" />
+    </Grid>
+    <Grid ColumnDefinitions="*,*" ColumnSpacing="14">
+      <StackPanel Spacing="4"><TextBlock Text="Transfer engine" /><ComboBox x:Name="EngineBox" HorizontalAlignment="Stretch" /></StackPanel>
+      <StackPanel Grid.Column="1" Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><ComboBox x:Name="BufferBox" HorizontalAlignment="Stretch" /></StackPanel>
+    </Grid>
+    <Border Background="{StaticResource SidebarBrush}" CornerRadius="8" Padding="10">
+      <StackPanel Spacing="4">
+        <CheckBox x:Name="ZeroBox" Content="Zero Local File Copies" />
+        <TextBlock Classes="caption" Text="Requires a configured direct-cloud engine. Mounted clients may cache files." TextWrapping="Wrap" />
+      </StackPanel>
+    </Border>
+    <TextBlock x:Name="ErrorText" Foreground="#B42318" FontSize="12" TextWrapping="Wrap" />
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">
+      <Button Classes="outline" Content="Cancel" Click="CancelClick" Width="100" />
+      <Button Classes="primary" Content="Start verified copy" Click="StartClick" Width="220" />
+    </StackPanel>
+  </StackPanel>
+</Window>

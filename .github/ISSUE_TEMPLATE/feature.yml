@@ -1,0 +1,17 @@
+name: Feature or engineering task
+description: Propose a scoped DriveMover feature.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should the user be able to accomplish?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Define observable completion and safe verification.
+    validations:
+      required: true
