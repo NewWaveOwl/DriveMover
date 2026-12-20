@@ -76,10 +76,24 @@ public sealed class RcloneTests : IDisposable
         var engine = Engine(runner);
         var plan = await engine.PlanAsync(Request);
         Assert.NotNull(plan.DestinationAccountBinding);
+        Assert.NotNull(plan.SourceAccountBinding);
         await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan with { DestinationAccountBinding = null }));
+        await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan with { SourceAccountBinding = null }));
         runner.AccountBinding = "different-synthetic-account";
         var error = await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan));
         Assert.Contains("account or root changed", error.Message);
+        Assert.Empty(runner.Published);
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "mkdir");
+    }
+
+    [Fact]
+    public async Task ReviewedPlanCannotReadChangedSourceAccount()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        runner.SourceBinding = "different-source-account";
+        await Assert.ThrowsAsync<IOException>(() => engine.ExecutePlanAsync(plan));
         Assert.Empty(runner.Published);
         Assert.DoesNotContain(runner.Commands, command => command[0] == "mkdir");
     }
@@ -202,6 +216,50 @@ public sealed class RcloneTests : IDisposable
             async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
     }
 
+    [Fact]
+    public async Task PinnedRcloneSnapshotReadsOnlyTheCapturedConfiguration()
+    {
+        var provisioner = new RcloneProvisioner(_root);
+        await provisioner.InstallAsync();
+        var first = Directory.CreateDirectory(Path.Combine(_root, "reviewed-source"));
+        var second = Directory.CreateDirectory(Path.Combine(_root, "changed-source"));
+        await File.WriteAllTextAsync(Path.Combine(first.FullName, "file.txt"), "AAA");
+        await File.WriteAllTextAsync(Path.Combine(second.FullName, "file.txt"), "BBB");
+        var config = Path.Combine(_root, "dedicated-test.conf");
+        var remote = new RemoteLocation("syntheticremote", "file.txt");
+        // Only the test harness uses a local alias. Production imports and plans allow only
+        // the two supported cloud backends. This exercises the actual binary without accounts.
+        await File.WriteAllTextAsync(config, $"[syntheticremote]\ntype = alias\nremote = {first.FullName.Replace('\\', '/')}\n");
+        var live = new RcloneProcess(provisioner, config);
+        var snapshot = new RcloneReadSnapshot(remote.Name, new Dictionary<string, string>
+        {
+            ["type"] = "alias", ["remote"] = first.FullName.Replace('\\', '/')
+        });
+        var bound = live.WithSnapshot(snapshot);
+        await File.WriteAllTextAsync(config, $"[syntheticremote]\ntype = alias\nremote = {second.FullName.Replace('\\', '/')}\n");
+        var raw = await live.RunAsync(["cat", remote.Argument], default);
+        raw.RequireSuccess();
+        Assert.Equal("BBB", raw.Output);
+        using var streamed = new MemoryStream();
+        await bound.ReadFileAsync(remote, (stream, token) => stream.CopyToAsync(streamed, token), default);
+        Assert.Equal("AAA", System.Text.Encoding.UTF8.GetString(streamed.ToArray()));
+        var listing = await bound.RunAsync(["lsjson", remote.Name + ":", "--recursive", "--hash"], default);
+        listing.RequireSuccess();
+        var hash = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes("AAA")));
+        Assert.Contains(hash, listing.Output, StringComparison.OrdinalIgnoreCase);
+        await Assert.ThrowsAsync<IOException>(() => bound.RunAsync(["mkdir", remote.Name + ":new"], default));
+        await Assert.ThrowsAsync<IOException>(() => bound.RunAsync(["lsjson", remote.Name + ":", "--config", config], default));
+
+        var yandexConfig = Path.Combine(_root, "numeric-yandex.conf");
+        await File.WriteAllTextAsync(yandexConfig, "[syntheticyandex]\ntype = yandex\napp_folder = 1\ntoken = {\"access_token\":\"synthetic-only\"}\n");
+        var yandexRunner = new RcloneProcess(provisioner, yandexConfig);
+        var connections = new CloudConnections(yandexRunner, yandexConfig);
+        var connection = await connections.RequireAsync("syntheticyandex", default);
+        var access = await connections.AccessAsync(connection, default);
+        Assert.True(access.AppFolder);
+        Assert.Equal("true", access.ReadSnapshot(connection).Options["app_folder"]);
+    }
+
     public void Dispose()
     {
         // Windows can keep a recently executed test binary locked briefly after process exit.
@@ -231,6 +289,7 @@ public sealed class RcloneTests : IDisposable
         public bool DuplicateAfterPublication { get; init; }
         public Queue<RcloneFailure> Failures { get; init; } = new();
         public string AccountBinding { get; set; } = "reviewed-synthetic-account";
+        public string SourceBinding { get; set; } = "reviewed-synthetic-source";
 
         public Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token, string? input = null, Action<long>? transferred = null)
         {
@@ -260,7 +319,17 @@ public sealed class RcloneTests : IDisposable
         public Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token) =>
             throw new InvalidOperationException("The fake publisher owns synthetic payloads.");
 
-        public Task<string> GetAccountBindingAsync(CloudConnection destination, CancellationToken token) => Task.FromResult(AccountBinding);
+        public IRcloneRunner WithSnapshot(RcloneReadSnapshot snapshot) => this;
+
+        public Task<string> GetAccountBindingAsync(CloudConnection connection, CancellationToken token) =>
+            Task.FromResult(connection.Name == "yandex" ? SourceBinding : AccountBinding);
+
+        public async Task<BoundCloudRead> BindReadAsync(CloudConnection connection, string? expectedBinding, CancellationToken token)
+        {
+            var binding = await GetAccountBindingAsync(connection, token);
+            if (expectedBinding is not null && expectedBinding != binding) throw new IOException("Cloud account or root changed.");
+            return new(binding, new RcloneReadSnapshot(connection.Name, new Dictionary<string, string> { ["type"] = connection.Provider }));
+        }
 
         public async Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token)
         {
@@ -268,9 +337,10 @@ public sealed class RcloneTests : IDisposable
             (await RunAsync(["mkdir", directory.Argument], token)).RequireSuccess();
         }
 
-        public Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null)
+        public Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
         {
             Assert.Equal(AccountBinding, expectedBinding);
+            Assert.Equal(SourceBinding, expectedSourceBinding);
             token.ThrowIfCancellationRequested();
             PublicationAttempts++;
             while (Failures.TryDequeue(out var failure))

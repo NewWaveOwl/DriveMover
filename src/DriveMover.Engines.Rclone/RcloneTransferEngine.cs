@@ -31,9 +31,9 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         return null;
     }
 
-    private async Task<Dictionary<string, Entry>> ListAsync(RemoteLocation root, bool allowMissing, CancellationToken token)
+    private static async Task<Dictionary<string, Entry>> ListAsync(IRcloneRunner reader, RemoteLocation root, bool allowMissing, CancellationToken token)
     {
-        var response = await RetryAsync(["lsjson", root.Argument, "--recursive", "--hash"], token);
+        var response = await RetryAsync(reader, ["lsjson", root.Argument, "--recursive", "--hash"], token);
         if (allowMissing && response.Failure == RcloneFailure.Missing) return new(StringComparer.Ordinal);
         response.RequireSuccess();
         var entries = JsonSerializer.Deserialize<Entry[]>(response.Output) ?? throw new IOException("Invalid remote listing.");
@@ -52,7 +52,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         return await CreatePlanAsync(request, cancellationToken);
     }
 
-    private async Task<MigrationPlan> CreatePlanAsync(MigrationRequest request, CancellationToken cancellationToken)
+    private async Task<MigrationPlan> CreatePlanAsync(MigrationRequest request, CancellationToken cancellationToken,
+        string? expectedSourceBinding = null, string? expectedDestinationBinding = null)
     {
         var parallel = MigrationRouter.ValidateResources(request);
         var source = RemoteLocation.Parse(request.SourcePath);
@@ -65,9 +66,12 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new NotSupportedException("Choose different cloud providers for this direct migration.");
         if (to.Provider == "drive" && to.Scope == "drive.readonly")
             throw new IOException("Google Drive destination requires write authorization.");
-        var accountBinding = await publisher.GetAccountBindingAsync(to, cancellationToken);
-        var sourceEntries = await ListAsync(source, false, cancellationToken);
-        var destinationEntries = await ListAsync(destination, true, cancellationToken);
+        var sourceRead = await publisher.BindReadAsync(from, expectedSourceBinding, cancellationToken);
+        var destinationRead = await publisher.BindReadAsync(to, expectedDestinationBinding, cancellationToken);
+        var sourceReader = runner.WithSnapshot(sourceRead.Snapshot);
+        var destinationReader = runner.WithSnapshot(destinationRead.Snapshot);
+        var sourceEntries = await ListAsync(sourceReader, source, false, cancellationToken);
+        var destinationEntries = await ListAsync(destinationReader, destination, true, cancellationToken);
         var filter = request.Filter ?? new();
         if (filter.MinimumBytes < 0 || filter.MaximumBytes < 0 || filter.MinimumBytes > filter.MaximumBytes)
             throw new ArgumentException("Invalid file-size filter.");
@@ -122,7 +126,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         }
 
         long? capacity = null;
-        var quota = await runner.RunAsync(["about", destination.Argument, "--json"], cancellationToken);
+        var quota = await destinationReader.RunAsync(["about", destination.Argument, "--json"], cancellationToken);
         if (quota.ExitCode == 0)
         {
             using var json = JsonDocument.Parse(quota.Output);
@@ -132,9 +136,10 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             issues.Add(new(destination.ToString(), "Insufficient reported destination cloud capacity."));
         if (capacity is null) issues.Add(new(destination.ToString(), "Provider capacity is unknown.", false));
         issues.Add(new(destination.ToString(), "Direct cloud route uses memory buffers. OS paging and provider-side processing are outside DriveMover's control.", false));
-        await RequireAccountBindingAsync(to, accountBinding, cancellationToken);
+        await RequireAccountBindingAsync(from, sourceRead.AccountBinding, cancellationToken);
+        await RequireAccountBindingAsync(to, destinationRead.AccountBinding, cancellationToken);
         return new(request with { SourcePath = source.ToString(), DestinationPath = destination.ToString(), Engine = Kind },
-            files, directories, issues, skipped, capacity, parallel, connections.Revision(), accountBinding);
+            files, directories, issues, skipped, capacity, parallel, connections.Revision(), destinationRead.AccountBinding, sourceRead.AccountBinding);
     }
 
     public async Task<MigrationResult> CopyAsync(MigrationRequest request, IProgress<MigrationProgress>? progress = null,
@@ -146,11 +151,12 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     {
         using var lease = connections.AcquireLease();
         if (!plan.CanStart) throw new IOException("Resolve migration plan conflicts before starting.");
-        if (string.IsNullOrWhiteSpace(plan.DestinationAccountBinding)) throw new IOException("The reviewed plan has no destination account binding. Review a new migration plan.");
+        if (string.IsNullOrWhiteSpace(plan.SourceAccountBinding) || string.IsNullOrWhiteSpace(plan.DestinationAccountBinding))
+            throw new IOException("The reviewed plan must bind both cloud accounts. Review a new migration plan.");
         if (plan.ConnectionRevision != connections.Revision()) throw new IOException("Cloud connections changed since review. Review a new migration plan.");
-        var fresh = await CreatePlanAsync(plan.Request, cancellationToken);
-        if (fresh.DestinationAccountBinding != plan.DestinationAccountBinding)
-            throw new IOException("Destination cloud account or root changed since review. Review a new migration plan.");
+        var fresh = await CreatePlanAsync(plan.Request, cancellationToken, plan.SourceAccountBinding, plan.DestinationAccountBinding);
+        if (fresh.SourceAccountBinding != plan.SourceAccountBinding || fresh.DestinationAccountBinding != plan.DestinationAccountBinding)
+            throw new IOException("Source or destination account or root changed since review. Review a new migration plan.");
         if (!fresh.CanStart || !fresh.DestinationDirectories.SequenceEqual(plan.DestinationDirectories) ||
             fresh.Files.Count != plan.Files.Count ||
             fresh.Files.Zip(plan.Files).Any(pair => !SameSnapshot(pair.First, pair.Second) ||
@@ -158,6 +164,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new IOException("Remote selection or destination changed since review. Review a new migration plan.");
         var source = RemoteLocation.Parse(fresh.Request.SourcePath);
         var destination = RemoteLocation.Parse(fresh.Request.DestinationPath);
+        var sourceConnection = await connections.RequireAsync(source.Name, cancellationToken);
         var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
         var pending = fresh.Files.Where(file => file.Disposition == FileDisposition.Copy).ToArray();
         var alreadyVerified = fresh.Files.Where(file => file.Disposition == FileDisposition.Identical).Sum(file => file.Length);
@@ -191,7 +198,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
             {
                 lock (progressLock) Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
-            }, token, plan.DestinationAccountBinding);
+            }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding);
             OnProgress(file.Length);
         });
 
@@ -199,9 +206,11 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         Dictionary<string, Entry> afterSource, afterDestination;
         try
         {
-            await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
-            afterSource = await ListAsync(source, false, cancellationToken);
-            afterDestination = await ListAsync(destination, false, cancellationToken);
+            var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding, cancellationToken);
+            var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
+            afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken);
+            afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken);
+            await RequireAccountBindingAsync(sourceConnection, plan.SourceAccountBinding, cancellationToken);
             await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
         }
         catch (DuplicateRemotePathException ex)
@@ -238,21 +247,19 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     private async Task RequireAccountBindingAsync(CloudConnection destination, string expectedBinding, CancellationToken token)
     {
         if (await publisher.GetAccountBindingAsync(destination, token) != expectedBinding)
-            throw new IOException("Destination cloud account or root changed since review. Review a new migration plan.");
+            throw new IOException($"Connection '{destination.Name}' account or root changed since review. Review a new migration plan.");
     }
 
     private static bool SameSnapshot(PlannedFile a, PlannedFile b) =>
         a.RelativePath == b.RelativePath && a.SourcePath == b.SourcePath && a.DestinationPath == b.DestinationPath &&
         a.Length == b.Length && a.ModifiedUtc == b.ModifiedUtc && CommonHash(a.SourceHashes, b.SourceHashes) != "";
 
-    private async Task<RcloneResponse> RetryAsync(IReadOnlyList<string> args, CancellationToken token,
-        string? input = null, Action<long>? report = null, Action? retry = null)
+    private static async Task<RcloneResponse> RetryAsync(IRcloneRunner reader, IReadOnlyList<string> args, CancellationToken token)
     {
         for (var attempt = 0; ; attempt++)
         {
-            var result = await runner.RunAsync(args, token, input, report);
+            var result = await reader.RunAsync(args, token);
             if (attempt == 3 || result.Failure is not (RcloneFailure.Transient or RcloneFailure.RateLimited)) return result;
-            retry?.Invoke();
             var delay = result.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1));
             await Task.Delay(delay, token);
         }

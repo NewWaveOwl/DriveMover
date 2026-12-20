@@ -37,6 +37,7 @@ public sealed class RcloneException(RcloneFailure failure, TimeSpan? retryAfter 
 
 public interface IRcloneRunner
 {
+    IRcloneRunner WithSnapshot(RcloneReadSnapshot snapshot);
     Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
         string? input = null, Action<long>? transferred = null);
     Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token);
@@ -44,7 +45,22 @@ public interface IRcloneRunner
 
 public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPath, OwnedProcesses? owned = null) : IRcloneRunner
 {
-    public RcloneProcess WithConfig(string path) => new(provisioner, path, owned);
+    private const string SnapshotRemote = "drivemoverreadonly";
+    private static readonly string[] CatFlags = ["--buffer-size", "0", "--multi-thread-streams", "0",
+        "--retries", "1", "--low-level-retries", "3", "--drive-stop-on-download-limit"];
+    private readonly RcloneReadSnapshot? _snapshot;
+
+    private RcloneProcess(RcloneProvisioner provisioner, OwnedProcesses? owned, RcloneReadSnapshot snapshot)
+        : this(provisioner, "", owned) => _snapshot = snapshot;
+
+    public IRcloneRunner WithSnapshot(RcloneReadSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        return new RcloneProcess(provisioner, owned, snapshot);
+    }
+
+    public RcloneProcess WithConfig(string path) => _snapshot is null ? new(provisioner, path, owned) :
+        throw new IOException("A bound reader cannot switch to a mutable configuration.");
     private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args)
     {
         var start = new ProcessStartInfo(provisioner.Resolve())
@@ -55,19 +71,43 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
             StandardInputEncoding = new UTF8Encoding(false)
         };
         foreach (var key in start.Environment.Keys.Where(key => key.StartsWith("RCLONE_", StringComparison.OrdinalIgnoreCase)).ToArray())
-            if (!key.Equals("RCLONE_CONFIG_PASS", StringComparison.OrdinalIgnoreCase)) start.Environment.Remove(key);
+            if (_snapshot is not null || !key.Equals("RCLONE_CONFIG_PASS", StringComparison.OrdinalIgnoreCase)) start.Environment.Remove(key);
         start.ArgumentList.Add("--config");
-        start.ArgumentList.Add(configPath);
+        // The pinned Rclone treats an empty config path as memory-only. No live config file,
+        // inherited remote options or refresh token can change the bound account or root.
+        start.ArgumentList.Add(_snapshot is null ? configPath : "");
         start.ArgumentList.Add("--ask-password=false");
         start.ArgumentList.Add("--use-json-log");
-        foreach (var arg in args) start.ArgumentList.Add(arg);
+        if (_snapshot is null)
+        {
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+        }
+        else
+        {
+            var flags = args.Count < 2 ? null : args[0] switch
+            {
+                "cat" => CatFlags,
+                "lsjson" => new[] { "--recursive", "--hash" },
+                "about" => new[] { "--json" },
+                _ => null
+            };
+            var prefix = _snapshot.Name + ":";
+            if (flags is null || !args.Skip(2).SequenceEqual(flags) || !args[1].StartsWith(prefix, StringComparison.Ordinal))
+                throw new IOException("Only reviewed reads of the bound cloud remote are supported.");
+            var folder = args[1][prefix.Length..];
+            if (folder.Length > 0 && !RemoteLocation.ValidRelative(folder)) throw new IOException("Invalid bound remote path.");
+            foreach (var option in _snapshot.Options)
+                start.Environment[$"RCLONE_CONFIG_{SnapshotRemote.ToUpperInvariant()}_{option.Key.ToUpperInvariant()}"] = option.Value;
+            start.ArgumentList.Add(args[0]);
+            start.ArgumentList.Add(new RemoteLocation(SnapshotRemote, folder).Argument);
+            foreach (var flag in flags) start.ArgumentList.Add(flag);
+        }
         return start;
     }
 
     public async Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token)
     {
-        var start = CreateStartInfo(["cat", source.Argument, "--buffer-size", "0", "--multi-thread-streams", "0",
-            "--retries", "1", "--low-level-retries", "3", "--drive-stop-on-download-limit"]);
+        var start = CreateStartInfo(["cat", source.Argument, .. CatFlags]);
         using var rc = ConfigureRemoteControl(start);
         var launch = owned?.BeginLaunch();
         using var process = Process.Start(start) ?? throw new IOException("Could not start Rclone.");

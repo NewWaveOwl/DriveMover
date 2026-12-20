@@ -9,10 +9,11 @@ namespace DriveMover.Engines.Rclone;
 
 public interface ICloudPublisher
 {
-    Task<string> GetAccountBindingAsync(CloudConnection destination, CancellationToken token);
+    Task<string> GetAccountBindingAsync(CloudConnection connection, CancellationToken token);
+    Task<BoundCloudRead> BindReadAsync(CloudConnection connection, string? expectedBinding, CancellationToken token);
     Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token);
     Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
-        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null);
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null);
 }
 
 /// <summary>Provider create-only publication; Rclone reads the source through a bounded pipe.</summary>
@@ -32,7 +33,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         !path.Any(c => c is '‛' or '\uFFFD' || c is >= '\u2400' and <= '\u2426' || c is >= '\uFF01' and <= '\uFF5E');
 
     public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
-        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null)
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
     {
         var source = RemoteLocation.Parse(file.SourcePath);
         var target = RemoteLocation.Parse(file.DestinationPath);
@@ -57,6 +58,12 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                 // account using the very same token that will authorize every destination write.
                 var (access, binding) = await GetVerifiedAccessAsync(destination, expectedBinding, forceRefresh, token);
                 expectedBinding ??= binding;
+                // Verify both accounts before any destination write. Every source read uses an
+                // immutable in-memory configuration derived from the exact verified access token.
+                var sourceConnection = await connections.RequireAsync(source.Name, token);
+                var (sourceAccess, sourceBinding) = await GetVerifiedAccessAsync(sourceConnection, expectedSourceBinding, forceRefresh, token);
+                expectedSourceBinding ??= sourceBinding;
+                var sourceReader = runner.WithSnapshot(sourceAccess.ReadSnapshot(sourceConnection));
                 forceRefresh = false;
 
                 if (destination.Provider == "drive")
@@ -64,7 +71,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                     googleParent ??= await GoogleParentAsync(parent, access, token);
                     googleId ??= await GenerateGoogleIdAsync(access, token);
                     if (attempt > 0 && await GoogleAlreadyCreatedAsync(googleId, file, name, googleParent, access, token)) { progress(file.Length); return; }
-                    await UploadGoogleAsync(source, file, name, googleParent, googleId, access, chunkMiB, progress, token);
+                    await UploadGoogleAsync(sourceReader, source, file, name, googleParent, googleId, access, chunkMiB, progress, token);
                 }
                 else if (destination.Provider == "yandex")
                 {
@@ -82,7 +89,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                     if (attempt > 0 && await YandexMatchesAsync(stage, file, access, token)) stageUploaded = true;
                     if (!stageUploaded)
                     {
-                        await UploadYandexStageAsync(source, file, stage, access, chunkMiB, progress, token);
+                        await UploadYandexStageAsync(sourceReader, source, file, stage, access, chunkMiB, progress, token);
                         stageUploaded = true;
                     }
                     await MoveYandexAsync(stage, final, access, token);
@@ -103,33 +110,40 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         }
     }
 
-    private async Task<CloudAccess> GetAccessAsync(CloudConnection destination, bool forceRefresh, CancellationToken token)
+    private async Task<CloudAccess> GetAccessAsync(CloudConnection connection, bool forceRefresh, CancellationToken token)
     {
         // Serialize token refreshes without retaining credentials between calls or migrations.
         await _credentialGate.WaitAsync(token);
         try
         {
             CloudAccess? access = null;
-            try { access = await connections.AccessAsync(destination, token); }
+            try { access = await connections.AccessAsync(connection, token); }
             catch (RcloneException ex) when (ex.Failure == RcloneFailure.Authentication) { }
             if (!forceRefresh && access is not null && access.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1)) return access;
             // Rclone owns refresh. Read the current token again after opening the backend.
-            var root = new RemoteLocation(destination.Name, "").Argument;
+            var root = new RemoteLocation(connection.Name, "").Argument;
             var refreshed = await runner.RunAsync(["about", root, "--json"], token);
             if (refreshed.Failure is RcloneFailure.Permanent or RcloneFailure.Authentication or RcloneFailure.Missing)
                 refreshed = await runner.RunAsync(["lsjson", root, "--max-depth", "1"], token);
             refreshed.RequireSuccess();
-            return await connections.AccessAsync(destination, token);
+            return await connections.AccessAsync(connection, token);
         }
         finally { _credentialGate.Release(); }
     }
 
-    public async Task<string> GetAccountBindingAsync(CloudConnection destination, CancellationToken token)
+    public async Task<string> GetAccountBindingAsync(CloudConnection connection, CancellationToken token) =>
+        (await BindReadAsync(connection, null, token)).AccountBinding;
+
+    public async Task<BoundCloudRead> BindReadAsync(CloudConnection connection, string? expectedBinding, CancellationToken token)
     {
         var refresh = false;
         for (var attempt = 0; ; attempt++)
         {
-            try { return (await GetVerifiedAccessAsync(destination, null, refresh, token)).Binding; }
+            try
+            {
+                var (access, binding) = await GetVerifiedAccessAsync(connection, expectedBinding, refresh, token);
+                return new(binding, access.ReadSnapshot(connection));
+            }
             catch (RcloneException ex) when (attempt < 3 && ex.Failure is RcloneFailure.Transient or RcloneFailure.RateLimited or RcloneFailure.Authentication)
             {
                 refresh = ex.Failure == RcloneFailure.Authentication;
@@ -138,11 +152,11 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         }
     }
 
-    private async Task<(CloudAccess Access, string Binding)> GetVerifiedAccessAsync(CloudConnection destination,
+    private async Task<(CloudAccess Access, string Binding)> GetVerifiedAccessAsync(CloudConnection connection,
         string? expectedBinding, bool forceRefresh, CancellationToken token)
     {
-        var access = await GetAccessAsync(destination, forceRefresh, token);
-        var uri = destination.Provider switch
+        var access = await GetAccessAsync(connection, forceRefresh, token);
+        var uri = connection.Provider switch
         {
             "drive" => $"{GoogleApi}/about?fields=user(permissionId)",
             "yandex" => $"{YandexApi}?fields=user.uid",
@@ -151,23 +165,41 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         using var response = await SendAsync(HttpMethod.Get, uri, access, null, token);
         await RequireAsync(response, token);
         using var metadata = Parse(await response.Content.ReadAsStringAsync(token));
-        var key = destination.Provider == "drive" ? "permissionId" : "uid";
+        var key = connection.Provider == "drive" ? "permissionId" : "uid";
         if (!metadata.RootElement.TryGetProperty("user", out var user) || user.ValueKind != JsonValueKind.Object ||
             !user.TryGetProperty(key, out var identity))
-            throw new IOException("Destination account identity is unavailable. Authorize account information access and review the migration again.");
+            throw new IOException($"Connection '{connection.Name}' account identity is unavailable. Authorize account information access and review the migration again.");
         var account = identity.ValueKind == JsonValueKind.String ? identity.GetString() :
-            destination.Provider == "yandex" && identity.ValueKind == JsonValueKind.Number ? identity.GetRawText() : null;
-        if (string.IsNullOrWhiteSpace(account)) throw new IOException("Destination account identity is unavailable. Review the migration again.");
+            connection.Provider == "yandex" && identity.ValueKind == JsonValueKind.Number ? identity.GetRawText() : null;
+        if (string.IsNullOrWhiteSpace(account)) throw new IOException($"Connection '{connection.Name}' account identity is unavailable. Review the migration again.");
+
+        string? applicationRoot = null;
+        if (connection.Provider == "yandex" && access.AppFolder)
+        {
+            // app:/ depends on the OAuth application as well as the user. An externally
+            // replaced token can belong to another app even if its configured client ID and
+            // the user's UID are unchanged. Bind the actual application root resource too.
+            using var root = await SendAsync(HttpMethod.Get,
+                $"{YandexApi}/resources?path={Uri.EscapeDataString("app:/")}&fields=type,resource_id", access, null, token);
+            await RequireAsync(root, token);
+            using var rootMetadata = Parse(await root.Content.ReadAsStringAsync(token));
+            var item = rootMetadata.RootElement;
+            if (item.TryGetProperty("type", out var kind) && kind.GetString() == "dir" &&
+                item.TryGetProperty("resource_id", out var resourceId) && resourceId.ValueKind == JsonValueKind.String)
+                applicationRoot = resourceId.GetString();
+            if (string.IsNullOrWhiteSpace(applicationRoot))
+                throw new IOException("Yandex application folder identity is unavailable. Review the connection before transferring.");
+        }
 
         // Persist only a digest of the provider's stable account and selected namespace. Token
         // rotation for the same account is allowed; a different account or root fails closed.
         var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            destination.Provider, destination.Name, destination.Scope, Account = account,
-            access.RootId, access.TeamDriveId, access.AppFolder, access.ClientId
+            connection.Provider, connection.Name, connection.Scope, Account = account,
+            access.RootId, access.RootFolderId, access.TeamDriveId, access.AppFolder, access.ClientId, ApplicationRoot = applicationRoot
         })));
         if (expectedBinding is not null && !binding.Equals(expectedBinding, StringComparison.Ordinal))
-            throw new IOException("Destination cloud account or root changed since review. Review a new migration plan.");
+            throw new IOException($"Connection '{connection.Name}' account or root changed since review. Review a new migration plan.");
         return (access, binding);
     }
 
@@ -317,13 +349,13 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         return true;
     }
 
-    private async Task UploadGoogleAsync(RemoteLocation source, PlannedFile file, string name, string parent, string id,
+    private async Task UploadGoogleAsync(IRcloneRunner sourceReader, RemoteLocation source, PlannedFile file, string name, string parent, string id,
         CloudAccess access, int chunkMiB, Action<long> progress, CancellationToken token)
     {
         var metadata = new { id, name, parents = new[] { parent }, mimeType = "application/octet-stream", modifiedTime = file.ModifiedUtc };
         if (file.Length == 0)
         {
-            await runner.ReadFileAsync(source, async (stream, ct) => await RequireEofAsync(stream, ct), token);
+            await sourceReader.ReadFileAsync(source, async (stream, ct) => await RequireEofAsync(stream, ct), token);
             using var empty = await SendAsync(HttpMethod.Post, $"{GoogleApi}/files?supportsAllDrives=true&fields=id", access,
                 JsonContent.Create(metadata), token);
             await RequireAsync(empty, token);
@@ -339,7 +371,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         await RequireAsync(initialized, token);
         var session = ValidateLink(initialized.Headers.Location, "www.googleapis.com", "upload.googleapis.com");
 
-        await runner.ReadFileAsync(source, async (stream, ct) =>
+        await sourceReader.ReadFileAsync(source, async (stream, ct) =>
         {
             var buffer = new byte[chunkMiB * 1024 * 1024];
             long offset = 0;
@@ -368,7 +400,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         }, token);
     }
 
-    private async Task UploadYandexStageAsync(RemoteLocation source, PlannedFile file, string stage,
+    private async Task UploadYandexStageAsync(IRcloneRunner sourceReader, RemoteLocation source, PlannedFile file, string stage,
         CloudAccess access, int chunkMiB, Action<long> progress, CancellationToken token)
     {
         using var prepared = await SendAsync(HttpMethod.Get,
@@ -376,7 +408,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         await RequireAsync(prepared, token);
         using var upload = Parse(await prepared.Content.ReadAsStringAsync(token));
         var href = ValidateYandexUploadLink(upload.RootElement.GetProperty("href").GetString());
-        await runner.ReadFileAsync(source, async (stream, ct) =>
+        await sourceReader.ReadFileAsync(source, async (stream, ct) =>
         {
             if (file.Length == 0) await RequireEofAsync(stream, ct);
             using var content = new ExactStreamContent(stream, file.Length, chunkMiB * 1024 * 1024, progress);

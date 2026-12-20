@@ -9,19 +9,48 @@ public sealed record CloudConnection(string Name, string Provider, string Scope)
         Provider == "drive" ? "Google" : "Yandex", Provider == "drive" ? "GD" : "YD", false, true);
 }
 
-internal sealed class CloudAccess(string token, string rootId, string teamDriveId, bool appFolder, string clientId, DateTimeOffset expiresAt)
+internal sealed class CloudAccess(string token, string tokenType, string rootFolderId, string teamDriveId, bool appFolder,
+    string clientId, string clientSecret, DateTimeOffset? tokenExpiry)
 {
     public string Token { get; } = token;
-    public string RootId { get; } = rootId;
+    private string TokenType { get; } = tokenType;
+    public string RootFolderId { get; } = rootFolderId;
+    public string RootId => RootFolderId.Length > 0 ? RootFolderId : TeamDriveId.Length > 0 ? TeamDriveId : "root";
     public string TeamDriveId { get; } = teamDriveId;
     public bool AppFolder { get; } = appFolder;
     public string ClientId { get; } = clientId;
-    public DateTimeOffset ExpiresAt { get; } = expiresAt;
+    private string ClientSecret { get; } = clientSecret;
+    private DateTimeOffset? TokenExpiry { get; } = tokenExpiry;
+    public DateTimeOffset ExpiresAt { get; } = tokenExpiry ?? DateTimeOffset.UtcNow.AddMinutes(5);
+
+    public RcloneReadSnapshot ReadSnapshot(CloudConnection connection)
+    {
+        // Supply only the verified access token. A child cannot refresh it into a different
+        // account using an unrelated refresh token or read the mutable managed config file.
+        var oauth = new Dictionary<string, object> { ["access_token"] = Token, ["token_type"] = TokenType };
+        if (TokenExpiry.HasValue) oauth["expiry"] = TokenExpiry.Value;
+        var options = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["type"] = connection.Provider,
+            ["token"] = JsonSerializer.Serialize(oauth)
+        };
+        if (ClientId.Length > 0) options["client_id"] = ClientId;
+        if (ClientSecret.Length > 0) options["client_secret"] = ClientSecret;
+        if (connection.Provider == "drive")
+        {
+            if (connection.Scope.Length > 0) options["scope"] = connection.Scope;
+            if (RootFolderId.Length > 0) options["root_folder_id"] = RootFolderId;
+            if (TeamDriveId.Length > 0) options["team_drive"] = TeamDriveId;
+        }
+        else if (connection.Provider == "yandex") options["app_folder"] = AppFolder ? "true" : "false";
+        else throw new NotSupportedException("Unsupported bound cloud provider.");
+        return new(connection.Name, options);
+    }
 }
 
 public sealed class CloudConnections(IRcloneRunner runner, string configPath)
 {
-    private static readonly HashSet<string> SafeKeys = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> SafeKeys = new(StringComparer.Ordinal)
         { "type", "token", "scope", "client_id", "client_secret", "root_folder_id", "team_drive", "config_is_local", "app_folder" };
 
     public IDisposable AcquireLease()
@@ -57,8 +86,16 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
                 throw new IOException("Unsupported connection name or configuration.");
             if (remote.Value.EnumerateObject().Any(option => !SafeKeys.Contains(option.Name)))
                 throw new IOException("Configuration contains unsupported backend options. Import a dedicated DriveMover configuration.");
+            if (remote.Value.EnumerateObject().Any(option => option.Value.ValueKind != JsonValueKind.String))
+                throw new IOException("Remote configuration options must be strings.");
+            if (remote.Value.TryGetProperty("app_folder", out var appFolder)) ReadRcloneBoolean(appFolder.GetString());
             var provider = remote.Value.TryGetProperty("type", out var type) ? type.GetString() : null;
             if (provider is not ("drive" or "yandex")) throw new IOException("Only Google Drive and Yandex Disk connections are supported.");
+            if (provider == "drive")
+                foreach (var key in new[] { "root_folder_id", "team_drive" })
+                    if (remote.Value.TryGetProperty(key, out var root) && root.GetString() is { Length: > 0 } id &&
+                        !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+                        throw new IOException("Unsupported Google Drive root or shared-drive ID.");
             var scope = remote.Value.TryGetProperty("scope", out var value) ? value.GetString() ?? "" : "";
             if (provider == "drive" && scope is not ("" or "drive" or "drive.readonly" or "drive.file"))
                 throw new IOException("Unsupported Google Drive scope.");
@@ -66,6 +103,14 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
         }
         return result;
     }
+
+    // Match the exact accepted forms of Go's strconv.ParseBool, used by the pinned Rclone.
+    private static bool ReadRcloneBoolean(string? value) => value switch
+    {
+        "1" or "t" or "T" or "TRUE" or "true" or "True" => true,
+        "0" or "f" or "F" or "FALSE" or "false" or "False" => false,
+        _ => throw new IOException("Unsupported Rclone app_folder Boolean value. Correct the dedicated configuration before use.")
+    };
 
     public async Task ConnectAsync(string name, string provider, string scope, CancellationToken token = default)
     {
@@ -141,14 +186,18 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
             using var oauth = JsonDocument.Parse(config.GetProperty("token").GetString() ?? "{}");
             var access = oauth.RootElement.GetProperty("access_token").GetString();
             if (string.IsNullOrWhiteSpace(access) || access.Any(char.IsControl)) throw new RcloneException(RcloneFailure.Authentication);
-            var root = config.TryGetProperty("root_folder_id", out var folder) ? folder.GetString() : null;
+            var root = config.TryGetProperty("root_folder_id", out var folder) ? folder.GetString() ?? "" : "";
             var teamDrive = config.TryGetProperty("team_drive", out var drive) ? drive.GetString() ?? "" : "";
-            if (string.IsNullOrWhiteSpace(root)) root = teamDrive;
-            var app = config.TryGetProperty("app_folder", out var appValue) && bool.TryParse(appValue.GetString(), out var appFolder) && appFolder;
+            var app = config.TryGetProperty("app_folder", out var appValue) && ReadRcloneBoolean(appValue.GetString());
             var client = config.TryGetProperty("client_id", out var clientId) ? clientId.GetString() ?? "" : "";
-            var expiry = oauth.RootElement.TryGetProperty("expiry", out var value) && DateTimeOffset.TryParse(value.GetString(), out var at)
-                ? at : DateTimeOffset.UtcNow.AddMinutes(5);
-            return new(access, string.IsNullOrWhiteSpace(root) ? "root" : root, teamDrive, app, client, expiry);
+            var secret = config.TryGetProperty("client_secret", out var clientSecret) ? clientSecret.GetString() ?? "" : "";
+            var tokenType = oauth.RootElement.TryGetProperty("token_type", out var type) ? type.GetString() ?? "Bearer" : "Bearer";
+            if (tokenType.Length == 0) tokenType = "Bearer";
+            if (!tokenType.Equals("Bearer", StringComparison.OrdinalIgnoreCase) && !tokenType.Equals("OAuth", StringComparison.OrdinalIgnoreCase))
+                throw new RcloneException(RcloneFailure.Authentication);
+            DateTimeOffset? expiry = oauth.RootElement.TryGetProperty("expiry", out var value) && DateTimeOffset.TryParse(value.GetString(), out var at) && at > DateTimeOffset.MinValue
+                ? at : null;
+            return new(access, tokenType, root, teamDrive, app, client, secret, expiry);
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         { throw new RcloneException(RcloneFailure.Authentication); }
