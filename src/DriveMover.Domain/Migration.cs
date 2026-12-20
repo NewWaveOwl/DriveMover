@@ -1,14 +1,14 @@
 namespace DriveMover.Domain;
 
 public enum EnginePreference { Automatic, Native, Rclone }
-public enum MigrationPhase { Scanning, Copying, Verifying, Completed, Paused, Failed }
+public enum MigrationPhase { Scanning, Copying, Verifying, Completed, Paused, Failed, Retrying, Unverified, Blocked }
 public enum MigrationAction { Copy, MoveAfterVerification }
 public enum ConflictPolicy { VerifyOrFail, KeepBoth, ReplaceApproved }
 public enum FileDisposition { Copy, Identical, Rename, Replace, Conflict }
 
-public sealed record StorageEndpoint(string Name, string Path, string Provider, string Initials, bool IsMountedCloud)
+public sealed record StorageEndpoint(string Name, string Path, string Provider, string Initials, bool IsMountedCloud, bool IsDirectCloud = false)
 {
-    public string ConnectionDescription => IsMountedCloud ? "Mounted · visible files only" : "Local folder";
+    public string ConnectionDescription => IsDirectCloud ? "Direct cloud · API" : IsMountedCloud ? "Mounted · visible files only" : "Local folder";
 }
 
 public sealed record MigrationFilter(
@@ -38,7 +38,8 @@ public sealed record PlannedFile(
     long Length,
     DateTime ModifiedUtc,
     FileDisposition Disposition,
-    string? DestinationHash = null);
+    string? DestinationHash = null,
+    IReadOnlyDictionary<string, string>? SourceHashes = null);
 
 public sealed record PlanIssue(string Path, string Message, bool IsBlocking = true);
 
@@ -49,7 +50,8 @@ public sealed record MigrationPlan(
     IReadOnlyList<PlanIssue> Issues,
     int SkippedEntries,
     long? AvailableBytes,
-    int EffectiveParallelTransfers)
+    int EffectiveParallelTransfers,
+    string? ConnectionRevision = null)
 {
     public long TotalBytes => Files.Sum(file => file.Length);
     public long TransferBytes => Files.Where(file => file.Disposition != FileDisposition.Identical).Sum(file => file.Length);
@@ -76,6 +78,7 @@ public sealed record VerifiedFile(string SourcePath, string DestinationPath, lon
     DateTime SourceModifiedUtc, string Sha256);
 
 public sealed record MigrationResult(int FilesVerified, long BytesVerified,
-    MigrationRequest? Request = null, IReadOnlyList<VerifiedFile>? VerifiedItems = null, long? BytesCopied = null);
+    MigrationRequest? Request = null, IReadOnlyList<VerifiedFile>? VerifiedItems = null, long? BytesCopied = null,
+    IReadOnlyList<PlanIssue>? VerificationIssues = null, bool ProviderVerified = false);
 
 public sealed record CleanupResult(int DeletedFiles, int AlreadyAbsentFiles, IReadOnlyList<PlanIssue> Issues);

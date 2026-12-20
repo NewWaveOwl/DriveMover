@@ -16,7 +16,7 @@ public partial class MigrationDialog : Window
 
     public MigrationDialog() : this(new MigrationRouter([new NativeTransferEngine()]), null) { }
 
-    public MigrationDialog(MigrationRouter router, MigrationRequest? defaults)
+    public MigrationDialog(MigrationRouter router, MigrationRequest? defaults, IReadOnlyList<string>? directCloudPaths = null)
     {
         _router = router;
         _seed = defaults;
@@ -36,6 +36,14 @@ public partial class MigrationDialog : Window
         ZeroBox.IsChecked = defaults?.ZeroLocalFileCopies ?? false;
         SourceBox.Text = defaults?.SourcePath;
         DestinationBox.Text = defaults?.DestinationPath;
+        if (directCloudPaths is { Count: > 0 })
+        {
+            SourceRemoteBox.ItemsSource = directCloudPaths;
+            DestinationRemoteBox.ItemsSource = directCloudPaths;
+            SourceRemoteBox.IsVisible = DestinationRemoteBox.IsVisible = true;
+            SourceRemoteBox.SelectionChanged += (_, _) => { if (SourceRemoteBox.SelectedItem is string path) SourceBox.Text = path; };
+            DestinationRemoteBox.SelectionChanged += (_, _) => { if (DestinationRemoteBox.SelectedItem is string path) DestinationBox.Text = path; };
+        }
         IncludeBox.Text = defaults?.Filter?.Include;
         ExcludeBox.Text = defaults?.Filter?.Exclude;
         ExtensionsBox.Text = defaults?.Filter?.Extensions;
@@ -109,7 +117,7 @@ public partial class MigrationDialog : Window
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var selection = _seed?.SelectedRelativePaths;
         if (selection is not { Count: > 0 } || string.IsNullOrWhiteSpace(_seed?.SourcePath) ||
-            !string.Equals(Path.GetFullPath(source), Path.GetFullPath(_seed.SourcePath), comparison))
+            RemoteLocation.IsRemote(source) || !string.Equals(Path.GetFullPath(source), Path.GetFullPath(_seed.SourcePath), comparison))
             selection = null;
         SelectionText.Text = selection is { Count: > 0 } ? $"Explorer selection: {selection.Count}." : "All eligible files under the chosen source.";
         return new MigrationRequest(source, destination,
@@ -149,7 +157,7 @@ public partial class MigrationDialog : Window
             PlanEntries.ItemsSource = plan.Files.Select(file => $"{file.Disposition}: {file.RelativePath} · {JobViewModel.FormatBytes(file.Length)}" +
                 (file.Disposition == FileDisposition.Rename ? $" → {Path.GetFileName(file.DestinationPath)}" : ""))
                 .Concat(plan.Issues.Select(issue => $"{(issue.IsBlocking ? "Blocked" : "Note")}: {issue.Path} — {issue.Message}"))
-                .Concat(plan.DestinationDirectories.Select(path => $"Folder: {Path.GetRelativePath(plan.Request.DestinationPath, path)}")).ToArray();
+                .Concat(plan.DestinationDirectories.Select(path => $"Folder: {(RemoteLocation.IsRemote(path) ? path : Path.GetRelativePath(plan.Request.DestinationPath, path))}")).ToArray();
             ApproveReplacementBox.IsVisible = replacements > 0;
             UpdateStartAvailability();
         }

@@ -2,17 +2,18 @@
 
 DriveMover is an open-source, local-first cloud and filesystem migration tool with a C# CLI and an Avalonia desktop interface. It is designed to support a native filesystem engine and a direct-cloud Rclone engine, with user-controlled memory usage and safe verification.
 
-## Current native migration workspace
+## Current migration workspace
 
 - Light Command Center desktop UI using the Figma palette and Oxygen Mono.
 - Local and mounted drive discovery, manual folder connections, and a dual-pane explorer with breadcrumbs, selection, search and size estimates.
 - Dry-run plans with selected folders, include/exclude filters, file-size and extension filters, conflict counts, capacity estimates and route validation.
 - Native file and folder copying with bounded parallel payload buffers and an overall configurable memory budget.
-- In-session progress, pause/retry and history, with native planning and copying via the CLI.
+- Shared background-worker progress, pause/resume and SQLite-backed migration history from Desktop and CLI.
+- Pinned Rclone direct-cloud transfers between Google Drive and Yandex Disk with browser authorization, quota and provider-hash verification.
 - SHA-256 verification before and after publication, default source preservation, and explicit Keep Both or reviewed replacement policies.
 - Separate source cleanup for verified move-intent jobs. Cleanup requires independent destination availability confirmation, including cloud sync when applicable, and typing `DELETE`.
 
-Rclone/direct-cloud integration, OAuth authorization, durable background worker, SQLite history, scheduling and installers are tracked on the roadmap. The native engine operates on visible filesystem paths. Provider clients may cache data on disk, and links, junctions and offline placeholders block the plan. The Zero Local File Copies setting refuses native filesystem routes. Native verification establishes filesystem equality only, not independent cloud-upload completion. Native source cleanup removes verified files after explicit confirmation; it does not remove source directories or directly delete cloud-provider objects.
+The native engine operates on visible filesystem paths. Provider clients may cache data on disk, and links, junctions and offline placeholders block the plan. Zero Local File Copies accepts only supported direct cloud endpoints. Native verification establishes filesystem equality; independent provider upload confirmation is still required when using mounted drives. Native source cleanup removes verified files after explicit confirmation. Direct-cloud migrations currently support copy and preserve original files. Scheduling and distribution installers remain on the roadmap.
 
 ## Run locally
 
@@ -44,7 +45,11 @@ Create the destination folder first. Dry runs do not write files or create direc
 
 `--move` selects move intent, but copying still preserves originals. In an interactive CLI session source cleanup is offered separately after the copy. It requires confirmation of destination availability and the exact phrase `DELETE`. In non-interactive sessions the original files remain. A failed or interrupted replacement may retain an identifiable `.drivemover-*.backup` recovery file at the destination.
 
-The configured memory budget limits reusable payload buffers. Hashing, metadata, UI, and OS or provider caching consume additional resources. Job plans and cleanup receipts are in memory until the durable worker milestone is implemented.
+The configured memory budget limits reusable payload buffers. Hashing, metadata, UI, and OS or provider caching consume additional resources. Job plans and verification receipts are persisted locally, with provider credentials kept in the separate private Rclone configuration.
+
+## Direct cloud
+
+Install Rclone and authorize Google Drive or Yandex Disk from the Connections screen or CLI. Use named paths such as `rclone://yd/` and `rclone://gd/YANDEX` in a reviewed migration. See the [direct cloud and worker guide](docs/direct-cloud.md) for the authorization workflow, CLI commands, zero-copy scope and current limitations.
 
 ## Project links
 
