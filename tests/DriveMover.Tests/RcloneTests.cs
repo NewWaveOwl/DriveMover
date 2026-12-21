@@ -331,6 +331,17 @@ public sealed class RcloneTests : IDisposable
     }
 
     [Fact]
+    public void YandexBoundReadHasNoncredentialRefreshSentinel()
+    {
+        var access = new CloudAccess("synthetic-access", "OAuth", "", "", false, "", "", DateTimeOffset.UtcNow.AddHours(1));
+        using var yandex = JsonDocument.Parse(access.ReadSnapshot(new("yandex", "yandex", "")).Options["token"]);
+        Assert.Equal("\u0000", yandex.RootElement.GetProperty("refresh_token").GetString());
+        Assert.Equal("synthetic-access", yandex.RootElement.GetProperty("access_token").GetString());
+        using var google = JsonDocument.Parse(access.ReadSnapshot(new("google", "drive", "drive.readonly")).Options["token"]);
+        Assert.False(google.RootElement.TryGetProperty("refresh_token", out _));
+    }
+
+    [Fact]
     public async Task ReviewEmptyCloudRootCannotVerifyWhenDestinationIsMissing()
     {
         var runner = new FakeRunner();

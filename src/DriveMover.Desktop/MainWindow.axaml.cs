@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using DriveMover.Domain;
@@ -16,7 +17,33 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContext = _viewModel;
+        Opened += async (_, _) =>
+        {
+            if (_viewModel.NeedsModeChoice) await ChooseModeAsync();
+        };
     }
+
+    private async Task ChooseModeAsync()
+    {
+        var choice = new Window { Title = "Welcome to DriveMover", Width = 650, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var easy = new Button { Content = "Start with Easy", Classes = { "primary" } };
+        var pro = new Button { Content = "Start with Pro", Classes = { "outline" } };
+        easy.Click += (_, _) => choice.Close(true);
+        pro.Click += (_, _) => choice.Close(false);
+        choice.Content = new StackPanel { Margin = new Thickness(30), Spacing = 18, Children =
+        {
+            new TextBlock { Text = "Choose how you want to migrate", FontSize = 27, TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+            new TextBlock { Text = "Easy · Step-by-step guidance with safe copy defaults." },
+            easy,
+            new TextBlock { Text = "Pro · Detailed plans, filters, engines and live transfer activity.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+            pro,
+            new TextBlock { Text = "Switch at any time. Both modes use your same local jobs and connections.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }
+        } };
+        _viewModel.SelectMode(await choice.ShowDialog<bool?>(this) ?? true);
+    }
+    private void EasyModeClick(object? sender, RoutedEventArgs e) => _viewModel.SelectMode(true);
+    private void ProModeClick(object? sender, RoutedEventArgs e) => _viewModel.SelectMode(false);
 
     private void TitleBarPressed(object? sender, PointerPressedEventArgs e)
     {
@@ -53,8 +80,17 @@ public partial class MainWindow : Window
             return;
         }
         if (!_viewModel.CanStart || (fromExplorer && !_viewModel.CanReviewSelection)) return;
-        var dialog = new MigrationDialog(_viewModel.Router, _viewModel.SetupDefaults(fromExplorer),
-            _viewModel.Drives.Where(drive => drive.Endpoint.IsDirectCloud).Select(drive => drive.Path).ToArray());
+        var defaults = _viewModel.SetupDefaults(fromExplorer);
+        if (_viewModel.EasyMode && defaults.SelectedRelativePaths?.Any(path => path.Contains('\r') || path.Contains('\n')) == true)
+        {
+            await ShowInformationAsync("Selection requires Pro", "Use the Pro file explorer for names containing line breaks.");
+            return;
+        }
+        Window dialog = _viewModel.EasyMode
+            ? new EasyMigrationDialog(_viewModel.Router, defaults,
+                () => _viewModel.Drives.ToArray(), ConnectCloudAsync)
+            : new MigrationDialog(_viewModel.Router, defaults,
+                _viewModel.Drives.Select(drive => drive.Path).ToArray());
         var plan = await dialog.ShowDialog<MigrationPlan?>(this);
         if (plan is not null) await _viewModel.StartAsync(plan);
     }
@@ -94,11 +130,21 @@ public partial class MainWindow : Window
             await CloudOperationAsync("Import connections", token => _viewModel.Runtime.Connections.ImportAsync(path, token));
     }
 
-    private async void ConnectCloudClick(object? sender, RoutedEventArgs e)
+    private async void ConnectCloudClick(object? sender, RoutedEventArgs e) => await ConnectCloudAsync(this);
+
+    private async Task ConnectCloudAsync(Window owner)
     {
-        if (_viewModel.Preview || _viewModel.IsBusy) return;
+        if (_viewModel.Preview) return;
+        if (_viewModel.IsBusy)
+        {
+            await ShowInformationAsync("Connection in use", "Pause active migrations before changing cloud connections.", owner);
+            return;
+        }
         if (!_viewModel.Runtime.Provisioner.IsInstalled)
-        { await ShowInformationAsync("Install Rclone", "Install the pinned Rclone release in Connections before authorizing a cloud account."); return; }
+        {
+            await CloudOperationAsync("Install pinned Rclone", token => _viewModel.Runtime.Provisioner.InstallAsync(token: token), owner);
+            if (!_viewModel.Runtime.Provisioner.IsInstalled) return;
+        }
         var dialog = new Window { Title = "Connect cloud account", Width = 560, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         var name = new TextBox { PlaceholderText = "Connection name (e.g. google)" };
         var provider = new ComboBox { ItemsSource = new[] { "Google Drive", "Yandex Disk" }, SelectedIndex = 0, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch };
@@ -109,10 +155,10 @@ public partial class MainWindow : Window
         connect.Click += (_, _) => dialog.Close(true);
         dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
             { new TextBlock { Text = "Choose provider and access level. Consent opens in your browser; no DriveMover account is required.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }, name, provider, scope, connect } };
-        if (!await dialog.ShowDialog<bool>(this)) return;
+        if (!await dialog.ShowDialog<bool>(owner)) return;
         var backend = provider.SelectedIndex == 0 ? "drive" : "yandex";
         var access = scope.SelectedIndex switch { 1 => "drive.file", 2 => "drive", _ => "drive.readonly" };
-        await CloudOperationAsync("Authorize cloud account", token => _viewModel.Runtime.Connections.ConnectAsync(name.Text ?? "", backend, access, token));
+        await CloudOperationAsync("Authorize cloud account", token => _viewModel.Runtime.Connections.ConnectAsync(name.Text ?? "", backend, access, token), owner);
     }
 
     private async void ManageCloudClick(object? sender, RoutedEventArgs e)
@@ -139,7 +185,7 @@ public partial class MainWindow : Window
         });
     }
 
-    private async Task CloudOperationAsync(string title, Func<CancellationToken, Task> operation)
+    private async Task CloudOperationAsync(string title, Func<CancellationToken, Task> operation, Window? owner = null)
     {
         using var cancellation = new CancellationTokenSource();
         var dialog = new Window { Title = title, Width = 470, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
@@ -148,7 +194,7 @@ public partial class MainWindow : Window
         dialog.Closing += (_, _) => cancellation.Cancel();
         dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
             { new TextBlock { Text = "Working… Complete browser consent if prompted.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }, cancel } };
-        var shown = dialog.ShowDialog(this);
+        var shown = dialog.ShowDialog(owner ?? this);
         string? error = null;
         try { await operation(cancellation.Token); }
         catch (OperationCanceledException) { error = "Operation cancelled or timed out."; }
@@ -156,7 +202,7 @@ public partial class MainWindow : Window
         { error = ex.Message; }
         finally { dialog.Close(); await shown; }
         await _viewModel.RefreshConnectionsAsync();
-        await ShowInformationAsync(title, error ?? "Completed successfully.");
+        await ShowInformationAsync(title, error ?? "Completed successfully.", owner);
     }
     private void HistoryClick(object? sender, RoutedEventArgs e) => _viewModel.Navigate("History");
     private async void LoadOlderJobsClick(object? sender, RoutedEventArgs e) => await _viewModel.LoadOlderJobsAsync();
@@ -230,7 +276,7 @@ public partial class MainWindow : Window
         await _viewModel.LoadJobDetailsAsync(job);
         if (!_viewModel.Preview)
         {
-            var details = new Window { Title = "Migration details", Width = 660, SizeToContent = SizeToContent.Height,
+            var details = new Window { Title = "Migration details", Width = 760, Height = 650,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner };
             var close = new Button { Content = "Close" };
             var json = new Button { Content = "Export JSON" };
@@ -243,15 +289,53 @@ public partial class MainWindow : Window
             verify.Click += async (_, _) =>
             {
                 try { await _viewModel.Runtime.Worker.VerifyAsync(job.Id); details.Close(); }
-                catch (IOException ex) { await ShowInformationAsync("Verification could not be queued", ex.Message); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                { await ShowInformationAsync("Verification could not be queued", ex.Message, details); }
             };
             cleanup.Click += async (_, _) => { details.Close(); await ReviewCleanupAsync(job); };
-            details.Content = new StackPanel { Margin = new Thickness(24), Spacing = 14, Children =
+            var issueRows = new System.Collections.ObjectModel.ObservableCollection<string>(
+                job.VerificationIssues.Select(issue => $"{issue.Path}: {issue.Message}"));
+            var issueList = new ListBox { ItemsSource = issueRows, MaxHeight = 180 };
+            var moreIssues = new Button { Content = "Load more verification issues",
+                IsVisible = issueRows.Count < (job.Result?.IssueCount ?? 0) };
+            moreIssues.Click += async (_, _) =>
+            {
+                moreIssues.IsEnabled = false;
+                try
+                {
+                    var page = await _viewModel.Runtime.Worker.GetVerificationPageAsync(job.Id, issueRows.Count);
+                    foreach (var issue in page.Issues) issueRows.Add($"{issue.Path}: {issue.Message}");
+                    moreIssues.IsVisible = page.Issues.Count > 0 && issueRows.Count < (job.Result?.IssueCount ?? 0);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                { await ShowInformationAsync("Issues could not load", ex.Message, details); }
+                finally { moreIssues.IsEnabled = true; }
+            };
+            var panel = new StackPanel { Margin = new Thickness(24), Spacing = 14, Children =
             {
                 new TextBlock { Text = MainViewModel.DescribeJob(job), TextWrapping = Avalonia.Media.TextWrapping.Wrap },
                 new TextBlock { Text = job.Metrics + "\n" + job.RetryTime, TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                new TextBlock { Text = $"Verification issues: {job.Result?.IssueCount ?? 0:N0}" },
+                issueList,
+                moreIssues,
                 new WrapPanel { Children = { json, csv, verify, cleanup, close } }
             } };
+            if (_viewModel.ProMode)
+            {
+                try
+                {
+                    var samples = await _viewModel.Runtime.Worker.GetTelemetryAsync(job.Id);
+                    panel.Children.Add(new TextBlock { Text = "Recorded transfer activity", FontSize = 18 });
+                    panel.Children.Add(new ListBox { MaxHeight = 180, ItemsSource = samples.Reverse().Select(sample =>
+                        $"{sample.At.ToLocalTime():g} · attempt {sample.Attempt} · {sample.Phase} · " +
+                        $"{JobViewModel.FormatBytes(sample.SentBytes)} sent · {sample.RetryCount} retries · {sample.ErrorCount} errors").ToArray() });
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                {
+                    panel.Children.Add(new TextBlock { Text = $"Transfer activity unavailable. {ex.Message}", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+                }
+            }
+            details.Content = new ScrollViewer { Content = panel };
             await details.ShowDialog(this);
             return;
         }
@@ -266,7 +350,8 @@ public partial class MainWindow : Window
         });
         if (file?.TryGetLocalPath() is not { } path) return;
         try { await MigrationReports.ExportAsync(_viewModel.Runtime.Worker, job.Id, path, csv); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { await ShowInformationAsync("Export failed", ex.Message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
+        { await ShowInformationAsync("Export failed", ex.Message, owner); }
     }
 
     private async Task ReviewCleanupAsync(JobViewModel job)
@@ -307,7 +392,19 @@ public partial class MainWindow : Window
                 string.Join("\n", result.Issues.Take(8).Select(issue => $"{issue.Path}: {issue.Message}")));
     }
 
-    private Task ShowInformationAsync(string title, string message)
+    private async void CopyDestinationClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.CurrentJob is { } job && Clipboard is { } clipboard)
+            await clipboard.SetTextAsync(job.Request.DestinationPath);
+    }
+    private async void OpenDestinationClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_viewModel.CanOpenDestination || _viewModel.CurrentJob is not { } job) return;
+        if (Directory.Exists(job.Request.DestinationPath))
+            await Launcher.LaunchDirectoryInfoAsync(new DirectoryInfo(job.Request.DestinationPath));
+        else await ShowInformationAsync("Destination unavailable", "Choose the destination path in your file manager.");
+    }
+    private Task ShowInformationAsync(string title, string message, Window? owner = null)
     {
         var dialog = new Window
         {
@@ -321,6 +418,6 @@ public partial class MainWindow : Window
         content.Children.Add(new TextBlock { Text = message, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
         content.Children.Add(close);
         dialog.Content = content;
-        return dialog.ShowDialog(this);
+        return dialog.ShowDialog(owner ?? this);
     }
 }

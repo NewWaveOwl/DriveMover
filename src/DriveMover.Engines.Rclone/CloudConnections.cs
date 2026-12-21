@@ -28,6 +28,11 @@ internal sealed class CloudAccess(string token, string tokenType, string rootFol
         // Supply only the verified access token. A child cannot refresh it into a different
         // account using an unrelated refresh token or read the mutable managed config file.
         var oauth = new Dictionary<string, object> { ["access_token"] = Token, ["token_type"] = TokenType };
+        // Pinned Yandex NewFs requires a nonempty refresh_token even when the access
+        // token is valid. Satisfy that startup check with a noncredential sentinel.
+        // If the child needs to refresh, the NUL value cannot authorize a refresh;
+        // the publisher must bind the account again using the managed configuration.
+        if (connection.Provider == "yandex") oauth["refresh_token"] = "\u0000";
         if (TokenExpiry.HasValue) oauth["expiry"] = TokenExpiry.Value;
         var options = new Dictionary<string, string>(StringComparer.Ordinal)
         {

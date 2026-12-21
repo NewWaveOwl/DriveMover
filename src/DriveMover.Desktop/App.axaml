@@ -78,6 +78,11 @@
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
     </Style>
+    <Style Selector="Button.outline.mode-selected">
+      <Setter Property="Background" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="Foreground" Value="White" />
+    </Style>
     <Style Selector="Button.nav">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />

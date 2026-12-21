@@ -49,10 +49,12 @@ public partial class MigrationDialog : Window
         ExtensionsBox.Text = defaults?.Filter?.Extensions;
         MinBox.Text = defaults?.Filter?.MinimumBytes?.ToString();
         MaxBox.Text = defaults?.Filter?.MaximumBytes?.ToString();
+        BandwidthBox.Text = (defaults?.BandwidthLimitMiB ?? 0).ToString();
+        ApiRateBox.Text = (defaults?.ApiRequestsPerSecond ?? 0).ToString();
         SelectionText.Text = defaults?.SelectedRelativePaths is { Count: > 0 } selection
             ? $"Explorer selection: {selection.Count}. Changing the source clears the selection."
             : "All eligible files under the chosen source.";
-        foreach (var box in new[] { SourceBox, DestinationBox, IncludeBox, ExcludeBox, ExtensionsBox, MinBox, MaxBox })
+        foreach (var box in new[] { SourceBox, DestinationBox, IncludeBox, ExcludeBox, ExtensionsBox, MinBox, MaxBox, BandwidthBox, ApiRateBox })
             box.TextChanged += (_, _) => InvalidatePlan();
         foreach (var box in new[] { EngineBox, BufferBox, ParallelBox, BudgetBox, ActionBox, ConflictBox })
             box.SelectionChanged += (_, _) => InvalidatePlan();
@@ -108,6 +110,13 @@ public partial class MigrationDialog : Window
         return value;
     }
 
+    private static int Limit(string? text, string name, int maximum)
+    {
+        if (!int.TryParse(text, out var value) || value < 0 || value > maximum)
+            throw new ArgumentException($"{name} must be a whole number from 0 to {maximum}.");
+        return value;
+    }
+
     private MigrationRequest ReadRequest()
     {
         var source = SourceBox.Text?.Trim();
@@ -130,7 +139,7 @@ public partial class MigrationDialog : Window
                 OptionalSize(MinBox.Text), OptionalSize(MaxBox.Text)),
             ParallelBox.SelectedItem is int parallel ? parallel : 1,
             BudgetBox.SelectedItem is int budget ? budget : 256, selection,
-            _seed?.BandwidthLimitMiB ?? 0, _seed?.ApiRequestsPerSecond ?? 0);
+            Limit(BandwidthBox.Text, "Bandwidth cap", 10240), Limit(ApiRateBox.Text, "API request cap", 100));
     }
 
     private async void PlanClick(object? sender, RoutedEventArgs e)
@@ -153,6 +162,7 @@ public partial class MigrationDialog : Window
                 $"{plan.Conflicts:N0} conflicts · {replacements:N0} replacements · " +
                 $"Space: {(plan.AvailableBytes.HasValue ? JobViewModel.FormatBytes(plan.AvailableBytes.Value) : "Unknown")}\n" +
                 $"Effective workers: {plan.EffectiveParallelTransfers} × {request.BufferMiB} MiB (budget {request.MemoryBudgetMiB} MiB)\n" +
+                $"Bandwidth cap: {request.BandwidthLimitMiB} MiB/s · API cap: {request.ApiRequestsPerSecond}/s (0 = unlimited)\n" +
                 (plan.CanStart ? "Ready for review. Write access will be checked at start." : "Blocked. Resolve the listed problems.");
             PlanIssues.Text = string.Join("\n", plan.Issues.Take(6).Select(issue => $"{(issue.IsBlocking ? "Blocked" : "Note")}: {issue.Message}"));
             PlanEntries.ItemsSource = plan.Files.Select(file => $"{file.Disposition}: {file.RelativePath} · {JobViewModel.FormatBytes(file.Length)}" +
