@@ -42,7 +42,7 @@ try {
     }
 
     Copy-Item -LiteralPath 'README.md' -Destination $payload
-    Copy-Item -LiteralPath 'docs/direct-cloud.md','docs/worker-queue.md','docs/release.md' -Destination $payload
+    Copy-Item -LiteralPath 'docs/direct-cloud.md','docs/worker-queue.md','docs/release.md','docs/mcp.md' -Destination $payload
     $licenses = Join-Path $payload 'licenses'
     New-Item -ItemType Directory -Path $licenses | Out-Null
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $licenses 'DriveMover-LICENSE.txt')

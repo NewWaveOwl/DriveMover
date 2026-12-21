@@ -8,6 +8,9 @@ namespace DriveMover.Infrastructure;
 
 public sealed class AppRuntime
 {
+    private readonly CloudPublisher _publisher;
+    private readonly RcloneTransferEngine _rclone;
+    private AgentStore? _agents;
     public AppRuntime(string? root = null, bool workerProcess = false)
     {
         Root = Path.GetFullPath(root ?? Environment.GetEnvironmentVariable("DRIVEMOVER_STATE_DIR") ??
@@ -19,7 +22,9 @@ public sealed class AppRuntime
         var runner = new RcloneProcess(Provisioner, config, workerProcess ? OwnedProcesses : null,
             OperatingSystem.IsWindows() ? new RcloneCredentialStore(Root) : null);
         Connections = new(runner, config);
-        Router = new([new NativeTransferEngine(), new RcloneTransferEngine(runner, Connections, new CloudPublisher(runner, Connections))]);
+        _publisher = new CloudPublisher(runner, Connections);
+        _rclone = new RcloneTransferEngine(runner, Connections, _publisher);
+        Router = new([new NativeTransferEngine(), _rclone]);
     }
 
     public string Root { get; }
@@ -29,6 +34,22 @@ public sealed class AppRuntime
     public OwnedProcesses OwnedProcesses { get; }
     public WorkerClient Worker => new(Root);
     public SettingsStore Settings => new(Root);
+    public AgentStore Agents => _agents ??= new(Root);
+
+    public async Task<AgentProfile> GrantAgentScopeAsync(Guid profileId, string path, bool read, bool write,
+        CancellationToken cancellationToken = default)
+    {
+        path = AgentPermissions.Normalize(path);
+        if (!DriveMover.Domain.RemoteLocation.IsRemote(path)) return Agents.Grant(profileId, new(path, read, write));
+        using var lease = Connections.AcquireLease();
+        var connection = await Connections.RequireAsync(DriveMover.Domain.RemoteLocation.Parse(path).Name, cancellationToken);
+        var binding = await _publisher.GetAccountBindingAsync(connection, cancellationToken);
+        return Agents.Grant(profileId, new(path, read, write, binding, Connections.Revision()));
+    }
+
+    internal Task<DriveMover.Domain.MigrationPlan> PlanAgentBoundAsync(DriveMover.Domain.MigrationRequest request,
+        string sourceBinding, string destinationBinding, CancellationToken token) =>
+        _rclone.PlanBoundAsync(request, sourceBinding, destinationBinding, token);
 
     private static void CreatePrivateDirectory(string path)
     {
