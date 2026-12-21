@@ -86,6 +86,41 @@ public sealed class NativeTransferTests : IDisposable
         Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
     }
 
+    [Fact]
+    public async Task VerificationProgressEnumeratesReviewedFilesOnlyForTotalsAndVerification()
+    {
+        var (source, destination) = Folders();
+        for (var i = 0; i < 32; i++)
+            await File.WriteAllTextAsync(Path.Combine(source, $"{i}.txt"), "synthetic");
+        var plan = await _engine.PlanAsync(new MigrationRequest(source, destination, 1));
+        await _engine.ExecutePlanAsync(plan);
+        var files = new CountingFiles(plan.Files);
+        var samples = new List<MigrationProgress>();
+        var verified = await _engine.VerifyPlanAsync(plan with { Files = files }, new InlineProgress(samples.Add));
+        Assert.Equal(32, verified.FilesVerified);
+        Assert.Equal(32, samples.Count);
+        Assert.All(samples, sample => Assert.Equal(plan.TotalBytes, sample.TotalBytes));
+        Assert.Equal(2, files.Enumerations);
+    }
+
+    private sealed class CountingFiles(IReadOnlyList<PlannedFile> items) : IReadOnlyList<PlannedFile>
+    {
+        public int Enumerations { get; private set; }
+        public int Count => items.Count;
+        public PlannedFile this[int index] => items[index];
+        public IEnumerator<PlannedFile> GetEnumerator()
+        {
+            Enumerations++;
+            return items.GetEnumerator();
+        }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class InlineProgress(Action<MigrationProgress> report) : IProgress<MigrationProgress>
+    {
+        public void Report(MigrationProgress value) => report(value);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

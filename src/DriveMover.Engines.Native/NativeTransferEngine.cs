@@ -48,6 +48,77 @@ public sealed class NativeTransferEngine : ITransferEngine
         }
     }
 
+    public async Task<MigrationResult> VerifyPlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var source = Normalize(plan.Request.SourcePath);
+        var destination = Normalize(plan.Request.DestinationPath);
+        var receipts = new List<VerifiedFile>();
+        var issues = new List<PlanIssue>();
+        var total = plan.TotalBytes;
+        var fileCount = plan.Files.Count;
+        foreach (var root in new[] { (Path: destination, IsDestination: true), (Path: source, IsDestination: false) })
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                CheckAncestors(root.Path);
+                var attributes = RequireSafeExisting(root.Path);
+                if (root.IsDestination && !attributes.HasFlag(FileAttributes.Directory))
+                    throw new IOException("The reviewed destination root is not a directory.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+            { issues.Add(new(root.Path, ex.Message)); }
+        }
+        if (issues.Count > 0)
+        {
+            progress?.Report(new(MigrationPhase.Unverified, total, 0, fileCount, 0,
+                ActualBytesCopied: 0, VerifiedBytes: 0, SentBytes: 0));
+            return new(0, 0, plan.Request, receipts, 0, issues);
+        }
+        long bytes = 0;
+        foreach (var file in plan.Files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var sourcePath = Normalize(file.SourcePath);
+                var destinationPath = Normalize(file.DestinationPath);
+                if ((!Equal(sourcePath, source) && !IsWithin(sourcePath, source)) ||
+                    !IsWithin(destinationPath, destination) || Equal(sourcePath, destinationPath) ||
+                    !Equal(file.SourcePath, sourcePath) || !Equal(file.DestinationPath, destinationPath))
+                    throw new IOException("File is outside the reviewed scope.");
+                CheckSource(file);
+                CheckAncestors(file.DestinationPath);
+                RequireSafeExisting(file.DestinationPath);
+                var hash = await HashAsync(file.SourcePath, cancellationToken);
+                if (hash != await HashAsync(file.DestinationPath, cancellationToken))
+                    throw new IOException("Destination checksum differs.");
+                CheckSource(file);
+                receipts.Add(Receipt(file, hash));
+                bytes += file.Length;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+            { issues.Add(new(file.RelativePath, ex.Message)); }
+            progress?.Report(new(MigrationPhase.Verifying, total, bytes, fileCount,
+                receipts.Count, file.RelativePath, 0, bytes, 0));
+        }
+        foreach (var directory in plan.DestinationDirectories)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (!Equal(directory, Normalize(directory)) || !Equal(directory, destination) && !IsWithin(directory, destination))
+                    throw new IOException("Directory is outside the reviewed scope.");
+                CheckAncestors(directory);
+                if (!Directory.Exists(directory)) throw new IOException("Destination directory is missing.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+            { issues.Add(new(directory, ex.Message)); }
+        }
+        return new(receipts.Count, bytes, plan.Request, receipts, 0, issues);
+    }
+
     private static void ValidateReviewedPlan(MigrationPlan approved, MigrationPlan current)
     {
         if (approved.Files.Count != current.Files.Count ||
@@ -69,6 +140,7 @@ public sealed class NativeTransferEngine : ITransferEngine
         IProgress<MigrationProgress>? progress, CancellationToken token)
     {
         RequireRunnable(plan);
+        using var limits = TransferLimits.Begin(plan.Request);
         token.ThrowIfCancellationRequested();
         CheckAncestors(plan.Request.DestinationPath);
         if (plan.Files.Any(file => file.Disposition != FileDisposition.Identical) ||
@@ -104,7 +176,8 @@ public sealed class NativeTransferEngine : ITransferEngine
                 if (stopwatch.ElapsedMilliseconds - lastReport < 100) return;
                 lastReport = stopwatch.ElapsedMilliseconds;
                 progress?.Report(new MigrationProgress(MigrationPhase.Copying, total, transferred,
-                    plan.Files.Count, verifiedFiles, file, actualCopied));
+                    plan.Files.Count, verifiedFiles, file, actualCopied, verifiedBytes, actualCopied,
+                    ThrottleWaits: TransferLimits.Waits));
             }
         }
 
@@ -130,7 +203,8 @@ public sealed class NativeTransferEngine : ITransferEngine
                         verifiedFiles++;
                         verifiedBytes += receipt.Length;
                         progress?.Report(new MigrationProgress(MigrationPhase.Verifying, total,
-                            transferred, plan.Files.Count, verifiedFiles, file.RelativePath, actualCopied));
+                            transferred, plan.Files.Count, verifiedFiles, file.RelativePath, actualCopied, verifiedBytes, actualCopied,
+                            ThrottleWaits: TransferLimits.Waits));
                     }
                 }
             }
@@ -153,7 +227,8 @@ public sealed class NativeTransferEngine : ITransferEngine
         await Task.WhenAll(workers).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         progress?.Report(new MigrationProgress(MigrationPhase.Completed, total, verifiedBytes,
-            plan.Files.Count, verifiedFiles, ActualBytesCopied: actualCopied));
+            plan.Files.Count, verifiedFiles, ActualBytesCopied: actualCopied, VerifiedBytes: verifiedBytes,
+            SentBytes: actualCopied, ThrottleWaits: TransferLimits.Waits));
         return new MigrationResult(verifiedFiles, verifiedBytes, plan.Request, receipts, actualCopied);
     }
 
@@ -224,6 +299,7 @@ public sealed class NativeTransferEngine : ITransferEngine
                 int count;
                 while ((count = await input.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
                 {
+                    await TransferLimits.BandwidthAsync(count, token);
                     await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
                     hash.AppendData(buffer, 0, count);
                     report(count);

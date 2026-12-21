@@ -3,6 +3,7 @@ using DriveMover.Application;
 using DriveMover.Domain;
 using DriveMover.Engines.Native;
 using DriveMover.Engines.Rclone;
+using DriveMover.Infrastructure;
 
 namespace DriveMover.Tests;
 
@@ -56,6 +57,54 @@ public sealed class RcloneTests : IDisposable
         var later = await engine.PlanAsync(Request);
         Assert.False(later.CanStart);
         Assert.Equal(1, later.Conflicts);
+    }
+
+    [Fact]
+    public async Task DirectWorkerPauseAndStopPreserveExistingFilesAndRetryReviewedPlan()
+    {
+        var runner = new FakeRunner { BlockPublication = true };
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new WorkerHost(runtime, new MigrationRouter([engine])).RunAsync(timeout.Token);
+        var worker = runtime.Worker;
+        async Task<JobSummary> Wait(Guid id, JobState expected)
+        {
+            while (true)
+            {
+                var job = await worker.GetSummaryAsync(id, timeout.Token);
+                if (job.State == expected) return job;
+                await Task.Delay(25, timeout.Token);
+            }
+        }
+        try
+        {
+            var id = await worker.SubmitAsync(plan, timeout.Token);
+            await runner.PublicationStarted.Task.WaitAsync(timeout.Token);
+            await worker.PauseAsync(id, timeout.Token);
+            await Wait(id, JobState.Paused);
+            await worker.PauseAsync(id, timeout.Token);
+            Assert.Empty(runner.Published);
+            Assert.Contains(runner.Destination, entry => entry.Path == "extra.txt");
+            await worker.CancelAsync(id, true, timeout.Token);
+            await worker.CancelAsync(id, true, timeout.Token);
+            await Wait(id, JobState.Stopped);
+            runner.BlockPublication = false;
+            await worker.ResumeAsync(id, timeout.Token);
+            var verified = await Wait(id, JobState.Verified);
+            Assert.Equal(2, verified.Result!.FilesVerified);
+            Assert.Single(runner.Published);
+            await worker.VerifyAsync(id, timeout.Token);
+            var verifiedAgain = await Wait(id, JobState.Verified);
+            Assert.Equal(3, verifiedAgain.Attempt);
+            Assert.Single(runner.Published);
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await host; } catch (OperationCanceledException) { }
+        }
     }
 
     [Fact]
@@ -272,6 +321,106 @@ public sealed class RcloneTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ReviewCloudPreflightUsesSavedApiLimit()
+    {
+        var runner = new FakeRunner();
+        await Engine(runner).PlanAsync(Request with { ApiRequestsPerSecond = 2 });
+        Assert.NotEmpty(runner.ListingRates);
+        Assert.All(runner.ListingRates, rate => Assert.Equal(2, rate));
+    }
+
+    [Fact]
+    public async Task ReviewEmptyCloudRootCannotVerifyWhenDestinationIsMissing()
+    {
+        var runner = new FakeRunner();
+        runner.Source.Clear();
+        runner.Destination.Clear();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        Assert.True(plan.CanStart);
+        var copied = await engine.ExecutePlanAsync(plan);
+        Assert.Empty(copied.VerificationIssues!);
+        var verified = await engine.VerifyPlanAsync(plan);
+        Assert.Empty(verified.VerificationIssues!);
+        runner.MissingTargetRoot = true;
+        var result = await engine.VerifyPlanAsync(plan);
+        var issue = Assert.Single(result.VerificationIssues!);
+        Assert.True(issue.IsBlocking);
+        Assert.Equal(plan.Request.DestinationPath, issue.Path);
+        Assert.Contains("destination root is missing", issue.Message);
+        Assert.Empty(runner.Published);
+    }
+
+    [Fact]
+    public async Task FailedCloudRecheckCannotReportPriorAttemptAsVerified()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new WorkerHost(runtime, new MigrationRouter([engine])).RunAsync(timeout.Token);
+        var worker = runtime.Worker;
+        async Task<JobSummary> WaitForCompletion(Guid id)
+        {
+            while (true)
+            {
+                var job = await worker.GetSummaryAsync(id, timeout.Token);
+                if (job.State is not (JobState.Running or JobState.Queued)) return job;
+                await Task.Delay(25, timeout.Token);
+            }
+        }
+        try
+        {
+            var id = await worker.SubmitAsync(plan, timeout.Token);
+            var copied = await WaitForCompletion(id);
+            Assert.Equal(JobState.Verified, copied.State);
+            Assert.Equal(2, copied.Result!.FilesVerified);
+            Assert.Equal(3L, copied.LastCopyBytes);
+            var originalBinding = runner.AccountBinding;
+            runner.AccountBinding = "different-synthetic-account";
+            await worker.VerifyAsync(id, timeout.Token);
+            var failed = await WaitForCompletion(id);
+            Assert.Equal(JobState.Failed, failed.State);
+            Assert.Equal(2, failed.Attempt);
+            Assert.Equal(0, failed.Progress.VerifiedFiles);
+            Assert.Null(failed.Result);
+            Assert.Null(await worker.GetResultAsync(id, true, timeout.Token));
+            Assert.Equal(3L, failed.LastCopyBytes);
+            var path = Path.Combine(_root, "failed-recheck.json");
+            await MigrationReports.ExportAsync(worker, id, path, false, timeout.Token);
+            using var report = JsonDocument.Parse(await File.ReadAllTextAsync(path, timeout.Token));
+            var row = report.RootElement;
+            Assert.Equal((0, 0L, 1), (row.GetProperty("VerifiedFiles").GetInt32(),
+                row.GetProperty("VerifiedBytes").GetInt64(), row.GetProperty("Telemetry").GetProperty("ErrorCount").GetInt32()));
+            Assert.Equal(3L, row.GetProperty("LastCopyBytes").GetInt64());
+            Assert.Equal(1, row.GetProperty("ErrorCount").GetInt32());
+            Assert.Equal(0L, row.GetProperty("SentBytes").GetInt64());
+            var csv = Path.Combine(_root, "failed-recheck.csv");
+            await MigrationReports.ExportAsync(worker, id, csv, true, timeout.Token);
+            var fields = (await File.ReadAllLinesAsync(csv, timeout.Token))[1].Split(',');
+            Assert.Equal("\"0\"", fields[5]);
+            Assert.Equal("\"0\"", fields[6]);
+            Assert.Equal("\"3\"", fields[^2]);
+            Assert.Equal("\"1\"", fields[^1]);
+            runner.AccountBinding = originalBinding;
+            await worker.VerifyAsync(id, timeout.Token);
+            var checkedAgain = await WaitForCompletion(id);
+            Assert.Equal(JobState.Verified, checkedAgain.State);
+            Assert.Equal(0L, checkedAgain.Result!.BytesCopied);
+            Assert.Equal(2, checkedAgain.Result.FilesVerified);
+            Assert.Equal(3L, checkedAgain.LastCopyBytes);
+            Assert.Single(runner.Published);
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await host; } catch (OperationCanceledException) { }
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        }
+    }
+
     private sealed record FakeEntry(string Path, long Size, bool IsDir, Dictionary<string, string>? Hashes, string? MimeType = null)
     {
         public DateTime ModTime => new(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -290,6 +439,10 @@ public sealed class RcloneTests : IDisposable
         public Queue<RcloneFailure> Failures { get; init; } = new();
         public string AccountBinding { get; set; } = "reviewed-synthetic-account";
         public string SourceBinding { get; set; } = "reviewed-synthetic-source";
+        public List<int> ListingRates { get; } = [];
+        public bool MissingTargetRoot { get; set; }
+        public bool BlockPublication { get; set; }
+        public TaskCompletionSource PublicationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token, string? input = null, Action<long>? transferred = null)
         {
@@ -302,6 +455,9 @@ public sealed class RcloneTests : IDisposable
                     output = """{"yandex":{"type":"yandex"},"google":{"type":"drive","scope":"drive"}}""";
                     break;
                 case "lsjson":
+                    ListingRates.Add(TransferLimits.ApiRate);
+                    if (MissingTargetRoot && args[1] == "google:target")
+                        return Task.FromResult(new RcloneResponse(3, "", RcloneFailure.Missing));
                     output = JsonSerializer.Serialize(args[1].StartsWith("yandex:") ? Source : Destination);
                     break;
                 case "about":
@@ -337,11 +493,13 @@ public sealed class RcloneTests : IDisposable
             (await RunAsync(["mkdir", directory.Argument], token)).RequireSuccess();
         }
 
-        public Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
+        public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
         {
             Assert.Equal(AccountBinding, expectedBinding);
             Assert.Equal(SourceBinding, expectedSourceBinding);
             token.ThrowIfCancellationRequested();
+            PublicationStarted.TrySetResult();
+            if (BlockPublication) await Task.Delay(Timeout.InfiniteTimeSpan, token);
             PublicationAttempts++;
             while (Failures.TryDequeue(out var failure))
             {
@@ -355,7 +513,6 @@ public sealed class RcloneTests : IDisposable
             Destination.Add(WrongCopiedHash ? File(path, "wrong") : Source.Single(entry => entry.Path == path));
             if (DuplicateAfterPublication) Destination.Add(File(path, "concurrent-hash"));
             progress(file.Length);
-            return Task.CompletedTask;
         }
     }
 }

@@ -220,6 +220,7 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
             var response = await process.WithConfig(temporary).RunAsync(["config", "dump"], token);
             response.RequireSuccess();
             ReadConnections(response.Output);
+            await process.ProtectImportedAsync(temporary, token);
             RotateRevision();
             File.Move(temporary, configPath, true);
         }
@@ -230,6 +231,11 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
     public async Task ExportAsync(string destination, CancellationToken token = default)
     {
         using var lease = AcquireLease();
+        if (runner is RcloneProcess { UsesManagedCredentials: true } process)
+        {
+            await process.ExportProtectedAsync(destination, token);
+            return;
+        }
         var bytes = await File.ReadAllBytesAsync(configPath, token);
         var header = System.Text.Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 512));
         if (!header.Split('\n').Any(line => line.TrimEnd('\r') == "RCLONE_ENCRYPT_V0:"))

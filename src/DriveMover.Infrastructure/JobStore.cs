@@ -4,24 +4,32 @@ using Microsoft.Data.Sqlite;
 
 namespace DriveMover.Infrastructure;
 
-public enum JobState { Queued, Running, Paused, Verified, Unverified, Failed, Blocked }
+public enum JobState { Queued, Running, Paused, Verified, Unverified, Failed, Blocked, Pausing, Stopping, Stopped }
+
+public sealed record JobTelemetry(DateTimeOffset At, int Attempt, MigrationPhase Phase, long SentBytes,
+    long VerifiedBytes, long DiscoveredBytes, double BytesPerSecond, double? EtaSeconds, int RetryCount,
+    DateTimeOffset? RetryAt, long ThrottleWaits, int ErrorCount);
 
 public sealed record StoredJob(Guid Id, MigrationPlan Plan, JobState State, MigrationProgress Progress,
-    MigrationResult? Result = null, string? Error = null, int Attempt = 0);
+    MigrationResult? Result = null, string? Error = null, int Attempt = 0, JobTelemetry? Telemetry = null, bool VerifyOnly = false,
+    long? LastCopyBytes = null);
 
 public sealed record VerificationSummary(int FilesVerified, long BytesVerified, long? BytesCopied,
     bool ProviderVerified, int? ReceiptCount, int IssueCount);
 
 public sealed record JobSummary(Guid Id, MigrationRequest Request, JobState State, MigrationProgress Progress,
-    VerificationSummary? Result, string? Error, int Attempt);
+    VerificationSummary? Result, string? Error, int Attempt, JobTelemetry? Telemetry = null,
+    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null, bool VerifyOnly = false, long? LastCopyBytes = null);
 
-public sealed record JobPage(IReadOnlyList<JobSummary> Jobs, long? NextCursor, Guid? ActiveJobId = null);
+public sealed record JobPage(IReadOnlyList<JobSummary> Jobs, long? NextCursor, Guid? ActiveJobId = null,
+    IReadOnlyDictionary<JobState, int>? Counts = null, string? RecoveryWarning = null);
 public sealed record VerificationPage(IReadOnlyList<VerifiedFile> Receipts, IReadOnlyList<PlanIssue> Issues);
 
 public sealed class JobStore
 {
     public const int PageSize = 100;
-    private const int SchemaVersion = 2;
+    private const int SchemaVersion = 4;
+    public const int TelemetryLimit = 600;
     private readonly string _connectionString;
 
     public JobStore(string root)
@@ -49,7 +57,9 @@ public sealed class JobStore
         }
 
         // Build small, independent projections once for existing v1 records. Polling never reads the large plan/result columns.
-        command.CommandText = """
+        if (schema < 2)
+        {
+            command.CommandText = """
             ALTER TABLE jobs ADD COLUMN request_summary TEXT;
             ALTER TABLE jobs ADD COLUMN result_summary TEXT;
             UPDATE jobs SET request_summary = json_remove(json_extract(plan,'$.Request'), '$.Filter', '$.SelectedRelativePaths'),
@@ -62,6 +72,43 @@ public sealed class JobStore
                 'IssueCount',coalesce(json_array_length(result,'$.VerificationIssues'),0)) END;
             PRAGMA user_version=2;
             """;
+            command.ExecuteNonQuery();
+        }
+        if (schema < 3)
+        {
+            command.CommandText = """
+                ALTER TABLE jobs ADD COLUMN queued_at TEXT;
+                ALTER TABLE jobs ADD COLUMN telemetry TEXT;
+                ALTER TABLE jobs ADD COLUMN created TEXT;
+                ALTER TABLE jobs ADD COLUMN verify_only INTEGER NOT NULL DEFAULT 0;
+                UPDATE jobs SET queued_at=updated,created=updated;
+                CREATE INDEX jobs_queue ON jobs(state,queued_at);
+                CREATE TABLE telemetry (job_id TEXT NOT NULL REFERENCES jobs(id), sample_at TEXT NOT NULL,
+                  attempt INTEGER NOT NULL, sample TEXT NOT NULL, PRIMARY KEY(job_id,attempt,sample_at));
+                PRAGMA user_version=3;
+                """;
+            command.ExecuteNonQuery();
+        }
+        // Retain the last completed copy's byte count separately. Older verification jobs
+        // could retain a prior result even when the new verification never completed.
+        command.CommandText = """
+            ALTER TABLE jobs ADD COLUMN last_copy_bytes INTEGER;
+            UPDATE jobs SET last_copy_bytes=json_extract(result_summary,'$.BytesCopied');
+            UPDATE jobs SET result=NULL,result_summary=NULL
+              WHERE verify_only=1 AND state NOT IN (3,4);
+            UPDATE jobs SET result=json_set(result,'$.BytesCopied',0),
+              result_summary=json_set(result_summary,'$.BytesCopied',0)
+              WHERE verify_only=1 AND result IS NOT NULL;
+            UPDATE jobs SET progress=json_set(progress,'$.ActualBytesCopied',0,'$.SentBytes',0)
+              WHERE verify_only=1;
+            UPDATE jobs SET telemetry=json_set(telemetry,'$.ErrorCount',1)
+              WHERE verify_only=1 AND state IN (5,6) AND telemetry IS NOT NULL;
+            UPDATE telemetry SET sample=json_set(sample,'$.ErrorCount',1)
+              WHERE json_extract(sample,'$.Phase') IN (5,9) AND EXISTS
+                (SELECT 1 FROM jobs WHERE jobs.id=telemetry.job_id AND jobs.attempt=telemetry.attempt
+                  AND jobs.verify_only=1 AND jobs.state IN (5,6));
+            PRAGMA user_version=4;
+            """;
         command.ExecuteNonQuery();
         transaction.Commit();
     }
@@ -73,14 +120,15 @@ public sealed class JobStore
         return db;
     }
 
-    private const string SummaryColumns = "id,request_summary,state,progress,result_summary,error,attempt";
+    private const string SummaryColumns = "id,request_summary,state,progress,result_summary,error,attempt,telemetry,created,updated,verify_only,last_copy_bytes";
 
-    public JobPage ListSummaries(long? before = null)
+    public JobPage ListSummaries(long? before = null, JobState? state = null)
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        command.CommandText = $"SELECT {SummaryColumns}, rowid FROM jobs WHERE ($before IS NULL OR rowid < $before) ORDER BY rowid DESC LIMIT $limit";
+        command.CommandText = $"SELECT {SummaryColumns}, rowid FROM jobs WHERE ($before IS NULL OR rowid < $before) AND ($state IS NULL OR state=$state) ORDER BY rowid DESC LIMIT $limit";
         command.Parameters.AddWithValue("$before", (object?)before ?? DBNull.Value);
+        command.Parameters.AddWithValue("$state", (object?)(int?)state ?? DBNull.Value);
         command.Parameters.AddWithValue("$limit", PageSize + 1);
         using var reader = command.ExecuteReader();
         var jobs = new List<JobSummary>();
@@ -89,7 +137,7 @@ public sealed class JobStore
         {
             if (jobs.Count == PageSize) return new(jobs, cursor);
             jobs.Add(ReadSummary(reader));
-            cursor = reader.GetInt64(7);
+            cursor = reader.GetInt64(12);
         }
         return new(jobs, null);
     }
@@ -108,19 +156,57 @@ public sealed class JobStore
         JsonSerializer.Deserialize<MigrationRequest>(reader.GetString(1))!, (JobState)reader.GetInt32(2),
         JsonSerializer.Deserialize<MigrationProgress>(reader.GetString(3))!,
         reader.IsDBNull(4) ? null : JsonSerializer.Deserialize<VerificationSummary>(reader.GetString(4)),
-        reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetInt32(6));
+        reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetInt32(6),
+        reader.IsDBNull(7) ? null : JsonSerializer.Deserialize<JobTelemetry>(reader.GetString(7)),
+        reader.IsDBNull(8) ? null : DateTimeOffset.Parse(reader.GetString(8), System.Globalization.CultureInfo.InvariantCulture),
+        DateTimeOffset.Parse(reader.GetString(9), System.Globalization.CultureInfo.InvariantCulture), reader.GetInt32(10) != 0,
+        reader.IsDBNull(11) ? null : reader.GetInt64(11));
+
+    public IReadOnlyDictionary<JobState, int> Counts()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT state,count(*) FROM jobs GROUP BY state";
+        using var reader = command.ExecuteReader();
+        var result = new Dictionary<JobState, int>();
+        while (reader.Read()) result[(JobState)reader.GetInt32(0)] = reader.GetInt32(1);
+        return result;
+    }
+
+    public StoredJob? NextQueued()
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT id FROM jobs WHERE state=$state ORDER BY queued_at,rowid LIMIT 1";
+        command.Parameters.AddWithValue("$state", (int)JobState.Queued);
+        return command.ExecuteScalar() is string id ? Get(Guid.Parse(id)) : null;
+    }
+
+    public IReadOnlyList<JobTelemetry> GetTelemetry(Guid id)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT sample FROM telemetry WHERE job_id=$id ORDER BY attempt,sample_at";
+        command.Parameters.AddWithValue("$id", id.ToString());
+        using var reader = command.ExecuteReader();
+        var result = new List<JobTelemetry>();
+        while (reader.Read()) result.Add(JsonSerializer.Deserialize<JobTelemetry>(reader.GetString(0))!);
+        return result;
+    }
 
     public StoredJob? Get(Guid id)
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        command.CommandText = "SELECT plan,state,progress,result,error,attempt FROM jobs WHERE id=$id";
+        command.CommandText = "SELECT plan,state,progress,result,error,attempt,telemetry,verify_only,last_copy_bytes FROM jobs WHERE id=$id";
         command.Parameters.AddWithValue("$id", id.ToString());
         using var reader = command.ExecuteReader();
         return reader.Read() ? new(id, JsonSerializer.Deserialize<MigrationPlan>(reader.GetString(0))!,
             (JobState)reader.GetInt32(1), JsonSerializer.Deserialize<MigrationProgress>(reader.GetString(2))!,
             reader.IsDBNull(3) ? null : JsonSerializer.Deserialize<MigrationResult>(reader.GetString(3)),
-            reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetInt32(5)) : null;
+            reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetInt32(5),
+            reader.IsDBNull(6) ? null : JsonSerializer.Deserialize<JobTelemetry>(reader.GetString(6)), reader.GetInt32(7) != 0,
+            reader.IsDBNull(8) ? null : reader.GetInt64(8)) : null;
     }
 
     public MigrationPlan? GetPlan(Guid id)
@@ -155,15 +241,16 @@ public sealed class JobStore
         return new(Read<VerifiedFile>("$.VerifiedItems"), Read<PlanIssue>("$.VerificationIssues"));
     }
 
-    public void Save(StoredJob job)
+    public void Save(StoredJob job, bool recordAttempt = true)
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
         using var command = db.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            UPDATE jobs SET state=$state,progress=$progress,result=$result,result_summary=$resultSummary,error=$error,
-              attempt=$attempt,updated=$updated WHERE id=$id;
+            UPDATE jobs SET queued_at=CASE WHEN $state=0 AND state<>0 THEN $updated ELSE queued_at END,
+              state=$state,progress=$progress,result=$result,result_summary=$resultSummary,error=$error,
+              attempt=$attempt,updated=$updated,telemetry=$telemetry,verify_only=$verifyOnly,last_copy_bytes=$lastCopyBytes WHERE id=$id;
             """;
         command.Parameters.AddWithValue("$id", job.Id.ToString());
         command.Parameters.AddWithValue("$state", (int)job.State);
@@ -175,17 +262,32 @@ public sealed class JobStore
         command.Parameters.AddWithValue("$error", (object?)job.Error ?? DBNull.Value);
         command.Parameters.AddWithValue("$attempt", job.Attempt);
         command.Parameters.AddWithValue("$updated", DateTime.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue("$telemetry", job.Telemetry is null ? DBNull.Value : JsonSerializer.Serialize(job.Telemetry));
+        command.Parameters.AddWithValue("$verifyOnly", job.VerifyOnly ? 1 : 0);
+        command.Parameters.AddWithValue("$lastCopyBytes", (object?)job.LastCopyBytes ??
+            (job.VerifyOnly ? null : (object?)job.Result?.BytesCopied) ?? DBNull.Value);
         if (command.ExecuteNonQuery() == 0)
         {
             command.CommandText = """
-                INSERT INTO jobs(id,plan,state,progress,result,error,attempt,updated,request_summary,result_summary)
-                  VALUES($id,$plan,$state,$progress,$result,$error,$attempt,$updated,$requestSummary,$resultSummary);
+                INSERT INTO jobs(id,plan,state,progress,result,error,attempt,updated,request_summary,result_summary,queued_at,telemetry,created,verify_only,last_copy_bytes)
+                  VALUES($id,$plan,$state,$progress,$result,$error,$attempt,$updated,$requestSummary,$resultSummary,$updated,$telemetry,$updated,$verifyOnly,$lastCopyBytes);
                 """;
             command.Parameters.AddWithValue("$plan", JsonSerializer.Serialize(job.Plan));
             command.Parameters.AddWithValue("$requestSummary", JsonSerializer.Serialize(job.Plan.Request with { Filter = null, SelectedRelativePaths = null }));
             command.ExecuteNonQuery();
         }
-        SaveAttempt(command, job.Attempt);
+        if (recordAttempt && job.State != JobState.Queued) SaveAttempt(command, job.Attempt);
+        if (job.Telemetry is { } telemetry)
+        {
+            command.CommandText = """
+                INSERT OR REPLACE INTO telemetry(job_id,sample_at,attempt,sample) VALUES($id,$sampleAt,$attempt,$telemetry);
+                DELETE FROM telemetry WHERE job_id=$id AND rowid NOT IN
+                  (SELECT rowid FROM telemetry WHERE job_id=$id ORDER BY attempt DESC,sample_at DESC LIMIT $retain);
+                """;
+            command.Parameters.AddWithValue("$sampleAt", telemetry.At.ToString("O"));
+            command.Parameters.AddWithValue("$retain", TelemetryLimit);
+            command.ExecuteNonQuery();
+        }
         transaction.Commit();
     }
 
@@ -194,9 +296,9 @@ public sealed class JobStore
         if (attempt <= 0) return;
         command.CommandText = """
             INSERT INTO attempts VALUES($id,$attempt,$state,$updated,
-                CASE WHEN $state=1 THEN NULL ELSE $updated END,$error)
+                CASE WHEN $state IN (1,7,8) THEN NULL ELSE $updated END,$error)
             ON CONFLICT(job_id,attempt) DO UPDATE SET state=$state,
-                finished=CASE WHEN $state=1 THEN NULL ELSE $updated END,error=$error;
+                finished=CASE WHEN $state IN (1,7,8) THEN NULL ELSE $updated END,error=$error;
             """;
         command.ExecuteNonQuery();
     }
@@ -208,14 +310,18 @@ public sealed class JobStore
         using var command = db.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            UPDATE attempts SET state=$paused,finished=$updated,error=$error
-              WHERE state IN ($queued,$running) AND job_id IN (SELECT id FROM jobs WHERE state IN ($queued,$running));
-            UPDATE jobs SET state=$paused,progress=json_set(progress,'$.Phase',$phase),error=$error,updated=$updated
-              WHERE state IN ($queued,$running);
+            UPDATE attempts SET state=CASE WHEN state=$stopping THEN $stopped ELSE $paused END,finished=$updated,error=$error
+              WHERE state IN ($running,$pausing,$stopping);
+            UPDATE jobs SET state=CASE WHEN state=$stopping THEN $stopped ELSE $paused END,
+              progress=json_set(progress,'$.Phase',CASE WHEN state=$stopping THEN $stoppedPhase ELSE $phase END),
+              telemetry=NULL,error=$error,updated=$updated WHERE state IN ($running,$pausing,$stopping);
             """;
         command.Parameters.AddWithValue("$paused", (int)JobState.Paused);
-        command.Parameters.AddWithValue("$queued", (int)JobState.Queued);
         command.Parameters.AddWithValue("$running", (int)JobState.Running);
+        command.Parameters.AddWithValue("$pausing", (int)JobState.Pausing);
+        command.Parameters.AddWithValue("$stopping", (int)JobState.Stopping);
+        command.Parameters.AddWithValue("$stopped", (int)JobState.Stopped);
+        command.Parameters.AddWithValue("$stoppedPhase", (int)MigrationPhase.Stopped);
         command.Parameters.AddWithValue("$phase", (int)MigrationPhase.Paused);
         command.Parameters.AddWithValue("$updated", DateTime.UtcNow.ToString("O"));
         command.Parameters.AddWithValue("$error", "Worker interrupted. Resume will revalidate the reviewed plan and existing files.");

@@ -10,9 +10,9 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        if (args is ["--worker"])
+        if (args is ["--worker"] or ["--worker", "--state-dir", _])
         {
-            new WorkerHost(new AppRuntime(workerProcess: true)).RunAsync().GetAwaiter().GetResult();
+            new WorkerHost(new AppRuntime(args.Length == 3 ? args[2] : null, workerProcess: true)).RunAsync().GetAwaiter().GetResult();
             return;
         }
         IsPreview = args.Contains("--preview", StringComparer.OrdinalIgnoreCase);
