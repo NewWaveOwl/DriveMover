@@ -44,7 +44,7 @@ jobs:
       - name: Smoke test Windows x64
         if: matrix.runtime == 'win-x64'
         run: ./scripts/Test-WindowsRelease.ps1 -ReleaseDirectory artifacts/package/dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: DriveMover-${{ matrix.runtime }}
           path: artifacts/package/dist/*
@@ -71,7 +71,7 @@ jobs:
           for folder in release/DriveMover-*; do
             (cd "$folder" && sha256sum -c *-SHA256SUMS.txt)
           done
-      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'release/DriveMover-*/*'
       - name: Create release draft
