@@ -299,11 +299,15 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             // Use the immutable plan ID as the job ID. A lost acknowledgement or repeated
             // request across sessions cannot create another job, including after a restart.
             if (store.GetSummary(request.Id) is { } existing)
-                return agents.WithProfile(profileId, "submit", request.Id, profile =>
+            {
+                var accepted = agents.WithProfile(profileId, "submit", request.Id, profile =>
                 {
                     RequireAgentJob(profile, existing);
                     return new WorkerResponse(existing.Id);
                 });
+                if (existing.State == JobState.Queued) PumpQueue(store);
+                return accepted;
+            }
             var response = agents.WithApprovedPlan(profileId, request.Id, (profile, reviewed) =>
             {
                 _router.Select(reviewed.Plan.Request);
@@ -322,9 +326,27 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         var result = agents.WithProfile(profileId, request.Command, request.Id == Guid.Empty ? null : request.Id, profile =>
         {
             if (request.Command == "agent-list")
-                return new WorkerResponse(Page: store.ListSummaries(request.Cursor, agentProfile: profile.Id, agentRevision: profile.Revision));
+            {
+                var page = store.ListSummaries(request.Cursor, agentProfile: profile.Id, agentRevision: profile.Revision);
+                if (page.Jobs.Any(job => job.State == JobState.Queued))
+                {
+                    PumpQueue(store);
+                    page = store.ListSummaries(request.Cursor, agentProfile: profile.Id, agentRevision: profile.Revision);
+                }
+                var jobs = page.Jobs.Select(WithAgentRecoveryWarning).ToArray();
+                return new WorkerResponse(Page: page with
+                {
+                    Jobs = jobs,
+                    RecoveryWarning = jobs.FirstOrDefault(job => job.RecoveryWarning is not null)?.RecoveryWarning
+                });
+            }
             var summary = store.GetSummary(request.Id) ?? throw new AgentAccessException("job_denied", "Job is outside the agent's current authorization.");
             RequireAgentJob(profile, summary);
+            if (request.Command is ("agent-summary" or "agent-report") && summary.State == JobState.Queued)
+            {
+                PumpQueue(store);
+                summary = WithAgentRecoveryWarning(store.GetSummary(request.Id) ?? throw new IOException("Worker job is missing."));
+            }
             if (request.Command == "agent-summary") return new WorkerResponse(Summary: summary);
             if (request.Command == "agent-report")
             {
@@ -348,6 +370,12 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         if (request.Command is "agent-pause" or "agent-resume" or "agent-cancel") PumpQueue(store);
         return result;
     }
+
+    private JobSummary WithAgentRecoveryWarning(JobSummary job) => job.State == JobState.Queued && _recoveryWarning is not null
+        ? job with { RecoveryWarning = _queueFaulted
+            ? "The worker could not save job state. Check DriveMover and restart the worker."
+            : "Worker recovery is temporarily blocking queued migrations. Check DriveMover and retry polling." }
+        : job;
 
     private static void RequireAgentJob(AgentProfile profile, JobSummary job)
     {

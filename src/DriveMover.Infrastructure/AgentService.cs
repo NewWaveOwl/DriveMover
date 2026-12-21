@@ -9,10 +9,10 @@ public sealed record AgentPlanInfo(Guid PlanId, string Digest, string Source, st
     int Conflicts, int BlockingIssues, bool ZeroLocalFileCopies, DateTimeOffset ExpiresAt, string Status);
 public sealed record AgentJobInfo(Guid JobId, string State, string Phase, long TotalBytes, long SentBytes, long VerifiedBytes,
     int TotalFiles, int VerifiedFiles, double BytesPerSecond, double? EtaSeconds, int RetryCount, int VerificationIssues,
-    bool? ProviderVerified, string? Error);
-public sealed record AgentJobsPage(IReadOnlyList<AgentJobInfo> Jobs, long? NextCursor);
+    bool? ProviderVerified, string? Error, string? RecoveryWarning = null);
+public sealed record AgentJobsPage(IReadOnlyList<AgentJobInfo> Jobs, long? NextCursor, string? RecoveryWarning = null);
 public sealed record AgentVerificationReport(Guid JobId, string State, int ReviewedFiles, long ReviewedBytes,
-    int VerifiedFiles, long VerifiedBytes, int Issues, bool? ProviderVerified, string? Error);
+    int VerifiedFiles, long VerifiedBytes, int Issues, bool? ProviderVerified, string? Error, string? RecoveryWarning = null);
 
 // Used exclusively by the local MCP tool registry. Responses are bounded summaries;
 // filenames, provider messages, credential records, file content and receipt paths
@@ -64,7 +64,7 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
     public async Task<AgentJobsPage> JobsAsync(long? before, CancellationToken token)
     {
         var page = await runtime.Worker.ListAgentJobsAsync(profileId, before, token);
-        return new(page.Jobs.Select(Summarize).ToArray(), page.NextCursor);
+        return new(page.Jobs.Select(Summarize).ToArray(), page.NextCursor, page.RecoveryWarning);
     }
 
     public async Task<AgentJobInfo> StatusAsync(Guid job, CancellationToken token) =>
@@ -78,7 +78,7 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
         var result = summary.Result;
         return new(summary.Id, summary.State.ToString(), plan.Files.Count, plan.TotalBytes,
             result?.FilesVerified ?? summary.Progress.VerifiedFiles, result?.BytesVerified ?? summary.Progress.VerifiedBytes ?? 0,
-            result?.IssueCount ?? 0, result?.ProviderVerified, SafeError(summary));
+            result?.IssueCount ?? 0, result?.ProviderVerified, SafeError(summary), summary.RecoveryWarning);
     }
 
     public Task PauseAsync(Guid job, CancellationToken token) => runtime.Worker.PauseAgentJobAsync(profileId, job, token);
@@ -89,7 +89,7 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
         job.Progress.TotalBytes, job.Telemetry?.SentBytes ?? job.Progress.SentBytes ?? job.Progress.ActualBytesCopied ?? 0,
         job.Progress.VerifiedBytes ?? job.Result?.BytesVerified ?? 0, job.Progress.TotalFiles, job.Progress.VerifiedFiles,
         job.Telemetry?.BytesPerSecond ?? 0, job.Telemetry?.EtaSeconds, job.Telemetry?.RetryCount ?? 0,
-        job.Result?.IssueCount ?? 0, job.Result?.ProviderVerified, SafeError(job));
+        job.Result?.IssueCount ?? 0, job.Result?.ProviderVerified, SafeError(job), job.RecoveryWarning);
 
     private static string? SafeError(JobSummary job) => job.Error is null ? null : job.State switch
     {

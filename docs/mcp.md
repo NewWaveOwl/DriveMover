@@ -41,6 +41,8 @@ The CLI review prints the immutable plan for the local user's inspection; it can
 
 All tool names have the prefix `drivemover_v1_`. Responses are typed JSON with `ok`, `errorCode`, `message` and `data` fields. Errors also set the MCP tool error flag.
 
+`path_missing` indicates a missing source, destination or selected filesystem entry. Job listings, status and verification reports include a `recoveryWarning` when worker recovery is blocking an authorized queued migration. Authorized polling retries queue processing when recovery clears.
+
 | Tool | Purpose |
 | --- | --- |
 | `discover` | List the profile's granted roots and permissions. |

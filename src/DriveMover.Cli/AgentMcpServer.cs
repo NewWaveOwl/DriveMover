@@ -105,6 +105,8 @@ public sealed class AgentMcpTools(AgentService service)
         try { reply = new(true, null, null, await action()); }
         catch (OperationCanceledException) { throw; }
         catch (AgentAccessException ex) { reply = new(false, ex.Code, ex.Message, default); }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        { reply = new(false, "path_missing", "A selected filesystem entry is missing. Check the source, destination and selected paths.", default); }
         catch (ArgumentException) { reply = new(false, "invalid_request", "Check the exact paths, selection and resource limits.", default); }
         catch (NotSupportedException) { reply = new(false, "unsupported_route", "The selected route or copy mode is unsupported.", default); }
         catch (RcloneException ex) { reply = new(false, "provider_" + ex.Failure.ToString().ToLowerInvariant(), "The provider operation failed. Check the connection or quota in DriveMover.", default); }

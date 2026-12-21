@@ -195,6 +195,136 @@ public sealed class McpInteropTests : IDisposable
         Assert.Equal("plan_changed", Assert.Throws<AgentAccessException>(() => runtime.Agents.Approve(altered.PlanId, altered.Digest)).Code);
     }
 
+    [Theory]
+    [InlineData("jobs")]
+    [InlineData("status")]
+    [InlineData("report")]
+    [InlineData("submit")]
+    public async Task AgentPollingRestartsQueueAfterTemporaryRecoveryFailure(string trigger)
+    {
+        if (!OperatingSystem.IsWindows()) return; // This fixture relies on Windows file sharing.
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        var source = Directory.CreateDirectory(Path.Combine(_root, "source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(_root, "target")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(source, "fixture.txt"), "synthetic");
+        var id = runtime.Agents.CreateProfile("Queue recovery").Id;
+        await runtime.GrantAgentScopeAsync(id, source, true, false);
+        await runtime.GrantAgentScopeAsync(id, target, false, true);
+        runtime.Agents.SetEnabled(id, true);
+        var agent = new AgentService(runtime, id);
+        var otherId = runtime.Agents.CreateProfile("Unrelated agent").Id;
+        runtime.Agents.SetEnabled(otherId, true);
+        var other = new AgentService(runtime, otherId);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = cancel.Token;
+        var plan = await agent.PlanAsync(source, target, false, null, 0, 0, token);
+        runtime.Agents.Approve(plan.PlanId, plan.Digest);
+        var worker = new WorkerHost(runtime).RunAsync(token);
+        try
+        {
+            // A synthetic stale record can't be removed while another reader holds it.
+            var records = Directory.CreateDirectory(Path.Combine(runtime.Root, "worker-processes"));
+            var record = Path.Combine(records.FullName, "2147483647-1-fixture.json");
+            await File.WriteAllTextAsync(record, "{}");
+            Guid job;
+            await using var client = await ConnectAsync(runtime, id, token);
+            using (File.Open(record, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                job = await agent.SubmitAsync(plan.PlanId, token);
+                var queued = (await CallAsync<AgentJobInfo>(client, "status", token, ("jobId", job))).Data!;
+                Assert.Equal("Queued", queued.State);
+                Assert.NotNull(queued.RecoveryWarning);
+                Assert.DoesNotContain(runtime.Root, queued.RecoveryWarning);
+                Assert.DoesNotContain("fixture.json", queued.RecoveryWarning);
+                var page = (await CallAsync<AgentJobsPage>(client, "jobs", token)).Data!;
+                Assert.Equal(queued.RecoveryWarning, page.RecoveryWarning);
+                Assert.Equal(queued.RecoveryWarning, Assert.Single(page.Jobs).RecoveryWarning);
+                Assert.Equal(queued.RecoveryWarning, (await CallAsync<AgentVerificationReport>(client, "report", token, ("jobId", job))).Data!.RecoveryWarning);
+                var unrelatedPage = await other.JobsAsync(null, token);
+                Assert.Empty(unrelatedPage.Jobs);
+                Assert.Null(unrelatedPage.RecoveryWarning);
+            }
+            Assert.Equal("job_denied", (await Assert.ThrowsAsync<AgentAccessException>(() => other.StatusAsync(job, token))).Code);
+            Assert.Equal("job_denied", (await Assert.ThrowsAsync<AgentAccessException>(() => other.SubmitAsync(plan.PlanId, token))).Code);
+            Assert.Empty((await other.JobsAsync(null, token)).Jobs);
+            var store = new JobStore(runtime.Root);
+            Assert.Equal(JobState.Queued, store.GetSummary(job)!.State);
+            switch (trigger)
+            {
+                case "jobs":
+                    Assert.Null((await CallAsync<AgentJobsPage>(client, "jobs", token)).Data!.RecoveryWarning);
+                    break;
+                case "status":
+                    Assert.Null((await CallAsync<AgentJobInfo>(client, "status", token, ("jobId", job))).Data!.RecoveryWarning);
+                    break;
+                case "report":
+                    Assert.Null((await CallAsync<AgentVerificationReport>(client, "report", token, ("jobId", job))).Data!.RecoveryWarning);
+                    break;
+                case "submit":
+                    Assert.Equal(job, (await CallAsync<AgentJobReference>(client, "submit", token, ("planId", plan.PlanId))).Data!.JobId);
+                    break;
+            }
+            // Read persistence directly to ensure the selected MCP action restarted the queue.
+            Assert.NotEqual(JobState.Queued, store.GetSummary(job)!.State);
+            await AwaitStateAsync(client, job, "Verified", token);
+            Assert.Equal(job, await agent.SubmitAsync(plan.PlanId, token));
+            Assert.Single((await agent.JobsAsync(null, token)).Jobs);
+            Assert.Equal("synthetic", await File.ReadAllTextAsync(Path.Combine(target, "fixture.txt"), token));
+            Assert.True(File.Exists(Path.Combine(source, "fixture.txt")));
+        }
+        finally { await cancel.CancelAsync(); try { await worker; } catch (OperationCanceledException) { } }
+    }
+
+    [Fact]
+    public async Task MissingGrantedSubfolderReturnsSpecificPlanningError()
+    {
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        var source = Directory.CreateDirectory(Path.Combine(_root, "source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(_root, "target")).FullName;
+        var id = runtime.Agents.CreateProfile("Plan errors").Id;
+        await runtime.GrantAgentScopeAsync(id, source, true, false);
+        await runtime.GrantAgentScopeAsync(id, target, false, true);
+        runtime.Agents.SetEnabled(id, true);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var client = await ConnectAsync(runtime, id, cancel.Token);
+        foreach (var (from, to, selection) in new[]
+        {
+            (Path.Combine(source, "missing"), target, (string[]?)null),
+            (source, Path.Combine(target, "missing"), null),
+            (source, target, new[] { "missing.txt" })
+        })
+        {
+            var reply = await CallAsync<AgentPlanInfo>(client, "plan", cancel.Token,
+                ("source", from), ("destination", to), ("zeroLocalFileCopies", false), ("selectedPaths", selection));
+            Assert.False(reply.Ok);
+            Assert.Equal("path_missing", reply.ErrorCode);
+            Assert.DoesNotContain(_root, reply.Message ?? "");
+            Assert.DoesNotContain("missing.txt", reply.Message ?? "");
+        }
+        var denied = await CallAsync<AgentPlanInfo>(client, "plan", cancel.Token,
+            ("source", Path.Combine(_root, "outside")), ("destination", target), ("zeroLocalFileCopies", false));
+        Assert.Equal("scope_denied", denied.ErrorCode);
+    }
+
+    [Fact]
+    public void CodexConfigurationUsesUnicodeScalarsForSupplementaryCharacters()
+    {
+        const string folder = "\U0001F4C1";
+        var id = Guid.NewGuid();
+        var command = $@"C:\Synthetic\{folder}\DriveMover.Cli.exe";
+        var prefix = "quoted\"\\\t\r\n\u007F";
+        var state = "/synthetic/" + folder;
+        var launch = new AgentClientLaunch(command, [prefix]);
+        var config = launch.Render(id, state, true);
+        Assert.Contains("command = \"C:\\\\Synthetic\\\\\\U0001F4C1\\\\DriveMover.Cli.exe\"", config, StringComparison.Ordinal);
+        Assert.Contains($"args = [\"quoted\\\"\\\\\\u0009\\u000D\\u000A\\u007F\", \"mcp\", \"serve\", \"{id}\", \"--state-dir\", \"/synthetic/\\U0001F4C1\"]", config, StringComparison.Ordinal);
+        Assert.DoesNotContain(@"\uD83D", config, StringComparison.OrdinalIgnoreCase);
+        var claude = JsonDocument.Parse(launch.Render(id, state, false));
+        var server = claude.RootElement.GetProperty("mcpServers").GetProperty("drivemover");
+        Assert.Equal(command, server.GetProperty("command").GetString());
+        Assert.Equal(launch.ServerArguments(id, state), server.GetProperty("args").EnumerateArray().Select(arg => arg.GetString()));
+    }
+
     private static async Task<McpClient> ConnectAsync(AppRuntime runtime, Guid profile, CancellationToken token)
     {
         var launch = AgentClientLaunch.LocateCli() ?? throw new InvalidOperationException("CLI build unavailable.");

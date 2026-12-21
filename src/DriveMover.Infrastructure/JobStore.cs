@@ -20,7 +20,7 @@ public sealed record VerificationSummary(int FilesVerified, long BytesVerified, 
 public sealed record JobSummary(Guid Id, MigrationRequest Request, JobState State, MigrationProgress Progress,
     VerificationSummary? Result, string? Error, int Attempt, JobTelemetry? Telemetry = null,
     DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null, bool VerifyOnly = false, long? LastCopyBytes = null,
-    Guid? AgentProfileId = null, int? AgentRevision = null, string? AgentName = null);
+    Guid? AgentProfileId = null, int? AgentRevision = null, string? AgentName = null, string? RecoveryWarning = null);
 
 public sealed record JobPage(IReadOnlyList<JobSummary> Jobs, long? NextCursor, Guid? ActiveJobId = null,
     IReadOnlyDictionary<JobState, int>? Counts = null, string? RecoveryWarning = null);
