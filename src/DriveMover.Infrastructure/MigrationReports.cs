@@ -14,14 +14,17 @@ public static class MigrationReports
     {
         var job = await worker.GetSummaryAsync(id, token);
         var plan = await worker.GetPlanAsync(id, token);
-        var result = await worker.GetResultAsync(id, includeReceipts: false, token);
+        var result = await worker.GetResultAsync(job, includeReceipts: false, token);
         var report = new
         {
             job.Id, job.State, job.Attempt, job.CreatedAt, job.UpdatedAt, job.Request.Engine,
             ReviewedFiles = plan.Files.Count, ReviewedBytes = plan.TotalBytes,
             VerifiedFiles = result?.FilesVerified ?? job.Progress.VerifiedFiles,
-            VerifiedBytes = result?.BytesVerified ?? job.Telemetry?.VerifiedBytes ?? 0,
-            SentBytes = job.Telemetry?.SentBytes ?? job.Progress.ActualBytesCopied ?? 0,
+            VerifiedBytes = result?.BytesVerified ?? job.Progress.VerifiedBytes ?? job.Telemetry?.VerifiedBytes ?? 0,
+            SentBytes = job.Telemetry?.SentBytes ?? job.Progress.SentBytes ?? job.Progress.ActualBytesCopied ?? 0,
+            job.LastCopyBytes,
+            ErrorCount = job.Telemetry?.ErrorCount ?? job.Result?.IssueCount ??
+                (job.State is JobState.Failed or JobState.Blocked ? 1 : 0),
             ProviderVerified = job.Result?.ProviderVerified, job.Telemetry,
             Error = job.Error is null ? null : DiagnosticRedactor.Redact(job.Error),
             Issues = result?.VerificationIssues?.Select(issue => new { Path = DiagnosticRedactor.Redact(issue.Path), Message = DiagnosticRedactor.Redact(issue.Message) })
@@ -30,9 +33,10 @@ public static class MigrationReports
         if (!csv) { await JsonSerializer.SerializeAsync(stream, report, Json, token); return; }
 
         await using var writer = new StreamWriter(stream);
-        await writer.WriteLineAsync("Job,State,Attempt,ReviewedFiles,ReviewedBytes,VerifiedFiles,VerifiedBytes,SentBytes,ProviderVerified,Error");
+        await writer.WriteLineAsync("Job,State,Attempt,ReviewedFiles,ReviewedBytes,VerifiedFiles,VerifiedBytes,SentBytes,ProviderVerified,Error,LastCopyBytes,ErrorCount");
         await writer.WriteLineAsync(string.Join(",", new object?[] { job.Id, job.State, job.Attempt, report.ReviewedFiles,
-            report.ReviewedBytes, report.VerifiedFiles, report.VerifiedBytes, report.SentBytes, report.ProviderVerified, report.Error }.Select(Cell)));
+            report.ReviewedBytes, report.VerifiedFiles, report.VerifiedBytes, report.SentBytes, report.ProviderVerified, report.Error,
+            report.LastCopyBytes, report.ErrorCount }.Select(Cell)));
         await writer.WriteLineAsync("Issue path,Message");
         foreach (var issue in report.Issues ?? [])
         {

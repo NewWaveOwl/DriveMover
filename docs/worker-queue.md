@@ -51,7 +51,7 @@ Exit codes:
 | 4 | Paused or blocked attached JSON copy |
 | 5 | Stopped attached JSON copy |
 
-Reports include reviewed and verified coverage, measured sent bytes, provider verification scope, sanitized failure context and verification issues. They may include filenames; diagnostics intentionally omit paths, provider configuration and error text. Neither exports credentials. Existing files are preserved. Store reports in a private location when they contain sensitive filenames.
+Reports include reviewed and verified coverage, measured sent bytes, provider verification scope, sanitized failure context and verification issues for the current attempt. The last completed copy attempt's byte count is recorded separately as LastCopyBytes, including when a verification fails before checking any files. Verification requires the reviewed destination root to exist, even when the plan contains no files. Reports may include filenames; diagnostics intentionally omit paths, provider configuration and error text. Neither exports credentials. Existing files are preserved. Store reports in a private location when they contain sensitive filenames.
 
 ## Testing
 

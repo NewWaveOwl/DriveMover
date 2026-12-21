@@ -55,6 +55,27 @@ public sealed class NativeTransferEngine : ITransferEngine
         var destination = Normalize(plan.Request.DestinationPath);
         var receipts = new List<VerifiedFile>();
         var issues = new List<PlanIssue>();
+        var total = plan.TotalBytes;
+        var fileCount = plan.Files.Count;
+        foreach (var root in new[] { (Path: destination, IsDestination: true), (Path: source, IsDestination: false) })
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                CheckAncestors(root.Path);
+                var attributes = RequireSafeExisting(root.Path);
+                if (root.IsDestination && !attributes.HasFlag(FileAttributes.Directory))
+                    throw new IOException("The reviewed destination root is not a directory.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+            { issues.Add(new(root.Path, ex.Message)); }
+        }
+        if (issues.Count > 0)
+        {
+            progress?.Report(new(MigrationPhase.Unverified, total, 0, fileCount, 0,
+                ActualBytesCopied: 0, VerifiedBytes: 0, SentBytes: 0));
+            return new(0, 0, plan.Request, receipts, 0, issues);
+        }
         long bytes = 0;
         foreach (var file in plan.Files)
         {
@@ -79,7 +100,7 @@ public sealed class NativeTransferEngine : ITransferEngine
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
             { issues.Add(new(file.RelativePath, ex.Message)); }
-            progress?.Report(new(MigrationPhase.Verifying, plan.TotalBytes, bytes, plan.Files.Count,
+            progress?.Report(new(MigrationPhase.Verifying, total, bytes, fileCount,
                 receipts.Count, file.RelativePath, 0, bytes, 0));
         }
         foreach (var directory in plan.DestinationDirectories)

@@ -151,7 +151,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         CancellationToken cancellationToken = default)
     {
         using var limits = TransferLimits.Begin(plan.Request);
-        progress?.Report(new(MigrationPhase.Scanning, plan.TotalBytes, 0, plan.Files.Count, 0));
+        var total = plan.TotalBytes;
+        progress?.Report(new(MigrationPhase.Scanning, total, 0, plan.Files.Count, 0));
         using var lease = connections.AcquireLease();
         if (!plan.CanStart) throw new IOException("Resolve migration plan conflicts before starting.");
         if (string.IsNullOrWhiteSpace(plan.SourceAccountBinding) || string.IsNullOrWhiteSpace(plan.DestinationAccountBinding))
@@ -171,13 +172,14 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
         var pending = fresh.Files.Where(file => file.Disposition == FileDisposition.Copy).ToArray();
         var alreadyVerified = fresh.Files.Where(file => file.Disposition == FileDisposition.Identical).Sum(file => file.Length);
+        var identicalFiles = fresh.IdenticalFiles;
         long copied = 0;
         var retries = 0;
         DateTimeOffset? retryAt = null;
         void Report(MigrationPhase phase, long bytes, int verified = 0) =>
-            progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
+            progress?.Report(new(phase, total, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
                 VerifiedBytes: alreadyVerified, SentBytes: TransferLimits.Sent, RetryAt: retryAt, RetryCount: retries, ThrottleWaits: TransferLimits.Waits));
-        Report(MigrationPhase.Copying, alreadyVerified, fresh.IdenticalFiles);
+        Report(MigrationPhase.Copying, alreadyVerified, identicalFiles);
         // Directories are created without replacing objects, before provider-native create-only publication.
         await publisher.EnsureDirectoryAsync(targetConnection, destination, plan.DestinationAccountBinding, cancellationToken);
         foreach (var folder in fresh.DestinationDirectories.OrderBy(path => path.Length))
@@ -201,7 +203,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                     copied += latest - fileBytes;
                     fileBytes = latest;
                     retryAt = null;
-                    Report(MigrationPhase.Copying, Math.Min(plan.TotalBytes, alreadyVerified + copied), fresh.IdenticalFiles);
+                    Report(MigrationPhase.Copying, Math.Min(total, alreadyVerified + copied), identicalFiles);
                 }
             }
             await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
@@ -210,7 +212,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                 {
                     retries++;
                     retryAt = TransferLimits.RetryAt;
-                    Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
+                    Report(MigrationPhase.Retrying, alreadyVerified + copied, identicalFiles);
                 }
             }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding);
             OnProgress(file.Length);
@@ -241,12 +243,13 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     private async Task<MigrationResult> VerifyRemoteAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress,
         long copied, CancellationToken cancellationToken, long sent = 0, int retries = 0)
     {
+        var total = plan.TotalBytes;
         var source = RemoteLocation.Parse(plan.Request.SourcePath);
         var destination = RemoteLocation.Parse(plan.Request.DestinationPath);
         var sourceConnection = await connections.RequireAsync(source.Name, cancellationToken);
         var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
         void Report(MigrationPhase phase, long bytes, int verified = 0) =>
-            progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
+            progress?.Report(new(phase, total, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
                 VerifiedBytes: bytes, SentBytes: sent, RetryCount: retries, ThrottleWaits: TransferLimits.Waits));
         Report(MigrationPhase.Verifying, 0);
         Dictionary<string, Entry> afterSource, afterDestination;

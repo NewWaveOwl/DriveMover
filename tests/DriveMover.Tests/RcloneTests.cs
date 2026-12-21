@@ -352,6 +352,75 @@ public sealed class RcloneTests : IDisposable
         Assert.Empty(runner.Published);
     }
 
+    [Fact]
+    public async Task FailedCloudRecheckCannotReportPriorAttemptAsVerified()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new WorkerHost(runtime, new MigrationRouter([engine])).RunAsync(timeout.Token);
+        var worker = runtime.Worker;
+        async Task<JobSummary> WaitForCompletion(Guid id)
+        {
+            while (true)
+            {
+                var job = await worker.GetSummaryAsync(id, timeout.Token);
+                if (job.State is not (JobState.Running or JobState.Queued)) return job;
+                await Task.Delay(25, timeout.Token);
+            }
+        }
+        try
+        {
+            var id = await worker.SubmitAsync(plan, timeout.Token);
+            var copied = await WaitForCompletion(id);
+            Assert.Equal(JobState.Verified, copied.State);
+            Assert.Equal(2, copied.Result!.FilesVerified);
+            Assert.Equal(3L, copied.LastCopyBytes);
+            var originalBinding = runner.AccountBinding;
+            runner.AccountBinding = "different-synthetic-account";
+            await worker.VerifyAsync(id, timeout.Token);
+            var failed = await WaitForCompletion(id);
+            Assert.Equal(JobState.Failed, failed.State);
+            Assert.Equal(2, failed.Attempt);
+            Assert.Equal(0, failed.Progress.VerifiedFiles);
+            Assert.Null(failed.Result);
+            Assert.Null(await worker.GetResultAsync(id, true, timeout.Token));
+            Assert.Equal(3L, failed.LastCopyBytes);
+            var path = Path.Combine(_root, "failed-recheck.json");
+            await MigrationReports.ExportAsync(worker, id, path, false, timeout.Token);
+            using var report = JsonDocument.Parse(await File.ReadAllTextAsync(path, timeout.Token));
+            var row = report.RootElement;
+            Assert.Equal((0, 0L, 1), (row.GetProperty("VerifiedFiles").GetInt32(),
+                row.GetProperty("VerifiedBytes").GetInt64(), row.GetProperty("Telemetry").GetProperty("ErrorCount").GetInt32()));
+            Assert.Equal(3L, row.GetProperty("LastCopyBytes").GetInt64());
+            Assert.Equal(1, row.GetProperty("ErrorCount").GetInt32());
+            Assert.Equal(0L, row.GetProperty("SentBytes").GetInt64());
+            var csv = Path.Combine(_root, "failed-recheck.csv");
+            await MigrationReports.ExportAsync(worker, id, csv, true, timeout.Token);
+            var fields = (await File.ReadAllLinesAsync(csv, timeout.Token))[1].Split(',');
+            Assert.Equal("\"0\"", fields[5]);
+            Assert.Equal("\"0\"", fields[6]);
+            Assert.Equal("\"3\"", fields[^2]);
+            Assert.Equal("\"1\"", fields[^1]);
+            runner.AccountBinding = originalBinding;
+            await worker.VerifyAsync(id, timeout.Token);
+            var checkedAgain = await WaitForCompletion(id);
+            Assert.Equal(JobState.Verified, checkedAgain.State);
+            Assert.Equal(0L, checkedAgain.Result!.BytesCopied);
+            Assert.Equal(2, checkedAgain.Result.FilesVerified);
+            Assert.Equal(3L, checkedAgain.LastCopyBytes);
+            Assert.Single(runner.Published);
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await host; } catch (OperationCanceledException) { }
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        }
+    }
+
     private sealed record FakeEntry(string Path, long Size, bool IsDir, Dictionary<string, string>? Hashes, string? MimeType = null)
     {
         public DateTime ModTime => new(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);

@@ -385,7 +385,8 @@ public sealed class MainViewModel : Bindable
         {
             var reviewed = await Runtime.Worker.GetPlanAsync(job.Id);
             job.ReviewedPlanSummary = $"Reviewed selection: {reviewed.Files.Count:N0} files · {JobViewModel.FormatBytes(reviewed.TotalBytes)} · {reviewed.IdenticalFiles:N0} already identical";
-            if (job.Result is { IssueCount: > 0 }) job.VerificationIssues = (await Runtime.Worker.GetVerificationPageAsync(job.Id)).Issues;
+            job.VerificationIssues = job.Result is { IssueCount: > 0 }
+                ? (await Runtime.Worker.GetVerificationPageAsync(job.Id)).Issues : [];
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException) { Notice = ex.Message; }
     }

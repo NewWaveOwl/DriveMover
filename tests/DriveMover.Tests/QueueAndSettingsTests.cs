@@ -197,6 +197,33 @@ public sealed class QueueAndSettingsTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task EmptyNativePlanCannotVerifyMissingDestinationRoot()
+    {
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        var source = Directory.CreateDirectory(Path.Combine(_root, "empty-source")).FullName;
+        var destination = Directory.CreateDirectory(Path.Combine(_root, "empty-destination")).FullName;
+        var plan = await runtime.Router.PlanAsync(new(source, destination, 1));
+        Assert.True(plan.CanStart);
+        var copied = await runtime.Router.ExecutePlanAsync(plan);
+        Assert.Equal(0, copied.FilesVerified);
+        var before = await runtime.Router.VerifyPlanAsync(plan);
+        Assert.Empty(before.VerificationIssues!);
+        var moved = Path.Combine(_root, "moved-destination");
+        Directory.Move(destination, moved);
+        var after = await runtime.Router.VerifyPlanAsync(plan);
+        Assert.Contains(after.VerificationIssues!, issue => issue.IsBlocking);
+        Assert.False(Directory.Exists(destination));
+        await File.WriteAllTextAsync(destination, "synthetic file in place of folder");
+        var wrongType = await runtime.Router.VerifyPlanAsync(plan);
+        Assert.Contains(wrongType.VerificationIssues!, issue => issue.IsBlocking);
+        File.Delete(destination);
+        try { Directory.CreateSymbolicLink(destination, moved); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException) { return; }
+        var linked = await runtime.Router.VerifyPlanAsync(plan);
+        Assert.Contains(linked.VerificationIssues!, issue => issue.IsBlocking);
+    }
+
     public void Dispose()
     {
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

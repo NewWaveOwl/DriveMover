@@ -192,6 +192,56 @@ public sealed class WorkerTests : IDisposable
         Assert.Equal(receipt, Assert.Single(store.GetVerificationPage(id, 0).Receipts));
     }
 
+    [Fact]
+    public void VersionThreeVerificationResultsSeparateHistoricalCopyBytesOnUpgrade()
+    {
+        var state = Directory.CreateDirectory(Path.Combine(_root, "legacy-verification")).FullName;
+        var request = new MigrationRequest("source", "destination", 1);
+        var plan = new MigrationPlan(request, [], [], [], 0, null, 1);
+        var receipt = new VerifiedFile("source/file.txt", "destination/file.txt", 3, DateTime.UtcNow, "synthetic-hash");
+        var previousResult = new MigrationResult(1, 3, request, [receipt], 3);
+        var failedId = Guid.NewGuid();
+        var verifiedId = Guid.NewGuid();
+        var store = new JobStore(state);
+        var failedProgress = new MigrationProgress(MigrationPhase.Failed, 3, 0, 1, 0,
+            ActualBytesCopied: 0, VerifiedBytes: 0, SentBytes: 0);
+        var failedTelemetry = new JobTelemetry(DateTimeOffset.UtcNow, 2, MigrationPhase.Failed, 0, 0, 3,
+            0, null, 0, null, 0, 0);
+        // Recreate the state written by a v3 worker after a failed recheck and a completed recheck.
+        store.Save(new(failedId, plan, JobState.Failed, failedProgress, previousResult, "Synthetic failure",
+            2, failedTelemetry, VerifyOnly: true));
+        store.Save(new(verifiedId, plan, JobState.Verified,
+            new(MigrationPhase.Completed, 3, 3, 1, 1, ActualBytesCopied: 3, VerifiedBytes: 3, SentBytes: 0),
+            previousResult, Attempt: 2, VerifyOnly: true));
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(state, "jobs.sqlite") }.ToString()))
+        {
+            db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = """
+                ALTER TABLE jobs DROP COLUMN last_copy_bytes;
+                PRAGMA user_version=3;
+                """;
+            command.ExecuteNonQuery();
+        }
+
+        var upgraded = new JobStore(state);
+        var failed = upgraded.GetSummary(failedId)!;
+        Assert.Equal(JobState.Failed, failed.State);
+        Assert.Null(failed.Result);
+        Assert.Equal(3L, failed.LastCopyBytes);
+        Assert.Equal(1, failed.Telemetry!.ErrorCount);
+        Assert.Equal(1, Assert.Single(upgraded.GetTelemetry(failedId)).ErrorCount);
+        Assert.Empty(upgraded.GetVerificationPage(failedId, 0).Receipts);
+        Assert.Null(upgraded.Get(failedId)!.Result);
+        var verified = upgraded.GetSummary(verifiedId)!;
+        Assert.Equal(3L, verified.LastCopyBytes);
+        Assert.Equal(0L, verified.Result!.BytesCopied);
+        Assert.Equal(1, verified.Result.FilesVerified);
+        Assert.Equal(0L, verified.Progress.ActualBytesCopied);
+        Assert.Equal(receipt, Assert.Single(upgraded.GetVerificationPage(verifiedId, 0).Receipts));
+        Assert.Equal(2, upgraded.ListSummaries().Jobs.Count);
+    }
+
     public void Dispose()
     {
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

@@ -61,17 +61,24 @@ public sealed class WorkerClient(string root)
     public async Task<MigrationResult?> GetResultAsync(Guid id, bool includeReceipts, CancellationToken token = default)
     {
         var job = await GetSummaryAsync(id, token);
+        return await GetResultAsync(job, includeReceipts, token);
+    }
+
+    internal async Task<MigrationResult?> GetResultAsync(JobSummary job, bool includeReceipts, CancellationToken token)
+    {
         if (job.Result is not { } summary) return null;
         var receipts = includeReceipts && summary.ReceiptCount.HasValue ? new List<VerifiedFile>() : null;
         var issues = new List<PlanIssue>();
         var count = Math.Max(includeReceipts ? summary.ReceiptCount ?? 0 : 0, summary.IssueCount);
         for (var offset = 0; offset < count; offset += JobStore.PageSize)
         {
-            var page = await GetVerificationPageAsync(id, offset, token);
+            var page = await GetVerificationPageAsync(job.Id, offset, token);
             receipts?.AddRange(page.Receipts);
             issues.AddRange(page.Issues);
         }
-        if (issues.Count != summary.IssueCount || receipts is not null && receipts.Count != summary.ReceiptCount)
+        var current = await GetSummaryAsync(job.Id, token);
+        if (current.Attempt != job.Attempt || current.State != job.State || current.Result != summary ||
+            issues.Count != summary.IssueCount || receipts is not null && receipts.Count != summary.ReceiptCount)
             throw new IOException("Verification data changed during retrieval. Refresh the job and try again.");
         return new(summary.FilesVerified, summary.BytesVerified, job.Request, receipts,
             summary.BytesCopied, issues, summary.ProviderVerified);
@@ -256,7 +263,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                     store.Save(existing with
                     {
                         State = JobState.Queued, Progress = QueuedProgress(existing.Plan),
-                        Error = null, Result = verifyOnly ? existing.Result : null, Telemetry = null, VerifyOnly = verifyOnly
+                        Error = null, Result = null, Telemetry = null, VerifyOnly = verifyOnly
                     }, recordAttempt: false);
                     PumpQueue(store);
                     return new(request.Id);
@@ -343,7 +350,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             {
                 if (_active != active) return;
                 var previous = active.Current.Progress.Phase;
-                progress = progress with { TotalBytes = job.Plan.TotalBytes, TotalFiles = job.Plan.Files.Count };
+                progress = progress with { TotalBytes = active.ReviewedBytes, TotalFiles = active.ReviewedFiles };
                 if (active.Current.State == JobState.Pausing) progress = progress with { Phase = MigrationPhase.Pausing };
                 if (active.Current.State == JobState.Stopping) progress = progress with { Phase = MigrationPhase.Stopping };
                 active.Current = active.Current with { Progress = progress };
@@ -369,15 +376,16 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             if (result is not null)
             {
                 var verified = result.VerificationIssues is not { Count: > 0 };
-                var copied = job.VerifyOnly ? job.Result?.BytesCopied : result.BytesCopied;
+                var copied = job.VerifyOnly ? 0 : result.BytesCopied;
                 result = result with { BytesCopied = copied };
                 current = current with { State = verified ? JobState.Verified : JobState.Unverified, Result = result,
+                    LastCopyBytes = job.VerifyOnly ? job.LastCopyBytes : copied ?? job.LastCopyBytes,
                     Progress = current.Progress with
                     {
                         Phase = verified ? MigrationPhase.Completed : MigrationPhase.Unverified,
-                        TotalBytes = job.Plan.TotalBytes,
+                        TotalBytes = active.ReviewedBytes,
                         TransferredBytes = job.VerifyOnly ? result.BytesVerified : current.Progress.TransferredBytes,
-                        TotalFiles = job.Plan.Files.Count, VerifiedFiles = result.FilesVerified, VerifiedBytes = result.BytesVerified,
+                        TotalFiles = active.ReviewedFiles, VerifiedFiles = result.FilesVerified, VerifiedBytes = result.BytesVerified,
                         ActualBytesCopied = copied, RetryAt = null
                     } };
             }
@@ -404,8 +412,9 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                         ? DiagnosticRedactor.Redact(failure.Message) : "Worker operation failed."
                 };
             }
-            current = current with { Telemetry = active.Sample(current.Progress, terminal: true,
-                errorCount: current.Result?.VerificationIssues?.Count ?? (failure is null || failure is OperationCanceledException ? 0 : 1)) };
+            var errorCount = current.State is JobState.Failed or JobState.Blocked
+                ? 1 : current.Result?.VerificationIssues?.Count ?? 0;
+            current = current with { Telemetry = active.Sample(current.Progress, terminal: true, errorCount: errorCount) };
             try { store.Save(current); }
             catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
             {
@@ -423,6 +432,9 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
     private sealed class ActiveJob(StoredJob job)
     {
         public StoredJob Current { get; set; } = job;
+        // PumpQueue initializes progress from the reviewed plan once before starting the attempt.
+        public long ReviewedBytes { get; } = job.Progress.TotalBytes;
+        public int ReviewedFiles { get; } = job.Progress.TotalFiles;
         public CancellationTokenSource Cancellation { get; } = new();
         public Task? Execution { get; set; }
         public Task? CancellationTask { get; set; }
@@ -447,7 +459,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             var eta = _rate > 0 && progress.TotalBytes > progress.TransferredBytes
                 ? (double?)(progress.TotalBytes - progress.TransferredBytes) / _rate : null;
             return new(DateTimeOffset.UtcNow, Current.Attempt, progress.Phase, sent,
-                progress.VerifiedBytes ?? 0, Math.Max(Current.Plan.TotalBytes, progress.TotalBytes),
+                progress.VerifiedBytes ?? 0, Math.Max(ReviewedBytes, progress.TotalBytes),
                 _rate, eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount);
         }
     }
