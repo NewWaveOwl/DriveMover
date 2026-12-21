@@ -207,18 +207,13 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         // Directories are created without replacing objects, before provider-native create-only publication.
         var foldersPrepared = 0;
         var folderTotal = fresh.DestinationDirectories.Count + 1;
+        var folderProgressLock = new object();
         void ReportFolders() => Report(MigrationPhase.Scanning, alreadyVerified, identicalFiles,
             new(MigrationInspectionStage.PreparingFolders, foldersPrepared, folderTotal));
         ReportFolders();
-        await publisher.EnsureDirectoryAsync(targetConnection, destination, plan.DestinationAccountBinding, cancellationToken);
-        foldersPrepared++;
-        ReportFolders();
-        foreach (var folder in fresh.DestinationDirectories.OrderBy(path => path.Length))
-        {
-            await publisher.EnsureDirectoryAsync(targetConnection, RemoteLocation.Parse(folder), plan.DestinationAccountBinding, cancellationToken);
-            foldersPrepared++;
-            ReportFolders();
-        }
+        var directories = new[] { destination }.Concat(fresh.DestinationDirectories.OrderBy(path => path.Length).Select(RemoteLocation.Parse)).ToArray();
+        await publisher.PrepareDirectoriesAsync(targetConnection, directories, plan.DestinationAccountBinding, fresh.EffectiveParallelTransfers,
+            () => { lock (folderProgressLock) { foldersPrepared++; ReportFolders(); } }, cancellationToken);
         Report(MigrationPhase.Copying, alreadyVerified, identicalFiles);
 
         // CreatePlanAsync validates the requested buffer and limits the effective

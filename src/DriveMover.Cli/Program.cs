@@ -104,6 +104,8 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" 
                 await runtime.Worker.PauseAsync(jobId, cts.Token); break;
             case ["resume", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.ResumeAsync(jobId, cts.Token); break;
+            case ["resume", var id, "--buffer", var value] when Guid.TryParse(id, out var jobId) && int.TryParse(value, out var bufferMiB):
+                await runtime.Worker.ResumeWithBufferAsync(jobId, bufferMiB, cts.Token); break;
             case ["stop" or "cancel", var id, "--yes"] when Guid.TryParse(id, out var stopId):
                 await runtime.Worker.CancelAsync(stopId, true, cts.Token); break;
             case ["stop" or "cancel", _]: throw new ArgumentException("Use --yes to confirm stopping the migration.");
@@ -234,7 +236,7 @@ DriveMover CLI — local and direct cloud migration
   connections connect <name> yandex
   connections import <config> | export <encrypted-config>
   jobs [--state State] | status <job-id> | jobs detail <job-id> | jobs plan <job-id>
-  start <reviewed-plan.json> | pause <job-id> | resume <job-id> | stop <job-id> --yes
+  start <reviewed-plan.json> | pause <job-id> | resume <job-id> [--buffer MiB] | stop <job-id> --yes
   verify <job-id> | report <job-id> <path> --format json|csv | diagnostics <path>
   settings show | settings set <settings.json> | worker stop
   mcp help | mcp profiles | mcp config <profile-id> codex|claude

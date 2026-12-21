@@ -22,7 +22,11 @@ public sealed class AppRuntime
         var runner = new RcloneProcess(Provisioner, config, workerProcess ? OwnedProcesses : null,
             OperatingSystem.IsWindows() ? new RcloneCredentialStore(Root) : null);
         Connections = new(runner, config);
-        _publisher = new CloudPublisher(runner, Connections);
+        _publisher = new CloudPublisher(runner, Connections, folderCachePath: () =>
+        {
+            try { return Settings.Load().PersistFolderMetadata ? Path.Combine(Root, "folder-metadata.json") : null; }
+            catch (IOException) { return null; }
+        });
         _rclone = new RcloneTransferEngine(runner, Connections, _publisher);
         Router = new([new NativeTransferEngine(), _rclone]);
     }

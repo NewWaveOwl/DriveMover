@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Security.Cryptography;
+using System.Collections.Concurrent;
 using DriveMover.Domain;
 
 namespace DriveMover.Engines.Rclone;
@@ -12,12 +13,22 @@ public interface ICloudPublisher
     Task<string> GetAccountBindingAsync(CloudConnection connection, CancellationToken token);
     Task<BoundCloudRead> BindReadAsync(CloudConnection connection, string? expectedBinding, CancellationToken token);
     Task EnsureDirectoryAsync(CloudConnection destination, RemoteLocation directory, string expectedBinding, CancellationToken token);
+    async Task PrepareDirectoriesAsync(CloudConnection destination, IReadOnlyList<RemoteLocation> directories,
+        string expectedBinding, int parallel, Action prepared, CancellationToken token)
+    {
+        foreach (var directory in directories)
+        {
+            await EnsureDirectoryAsync(destination, directory, expectedBinding, token);
+            prepared();
+        }
+    }
     Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
         Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null);
 }
 
 /// <summary>Provider create-only publication; Rclone reads the source through a bounded pipe.</summary>
-public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connections, HttpClient? transport = null) : ICloudPublisher
+public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connections, HttpClient? transport = null,
+    Func<string?>? folderCachePath = null) : ICloudPublisher
 {
     private static readonly HttpClient DefaultTransport = new(new HttpClientHandler { AllowAutoRedirect = false })
         { Timeout = Timeout.InfiniteTimeSpan };
@@ -306,24 +317,181 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
             foreach (var name in directory.Folder.Split('/'))
             {
                 path += name;
-                var uri = $"{YandexApi}/resources?path={Uri.EscapeDataString(path)}";
-                using var created = await SendAsync(HttpMethod.Put, uri, access, null, token);
-                if (created.StatusCode == HttpStatusCode.Conflict)
-                {
-                    using var existing = await SendAsync(HttpMethod.Get, uri + "&fields=type", access, null, token);
-                    await RequireAsync(existing, token);
-                    using var json = Parse(await existing.Content.ReadAsStringAsync(token));
-                    if (json.RootElement.GetProperty("type").GetString() != "dir") throw new RcloneException(RcloneFailure.Conflict);
-                }
-                else await RequireAsync(created, token);
+                await EnsureYandexPathAsync(path, access, token);
                 path += "/";
             }
         }
     }
 
+    private async Task EnsureYandexPathAsync(string path, CloudAccess access, CancellationToken token)
+    {
+        var uri = $"{YandexApi}/resources?path={Uri.EscapeDataString(path)}";
+        using var created = await SendAsync(HttpMethod.Put, uri, access, null, token);
+        if (created.StatusCode == HttpStatusCode.Conflict)
+        {
+            using var existing = await SendAsync(HttpMethod.Get, uri + "&fields=type", access, null, token);
+            await RequireAsync(existing, token);
+            using var json = Parse(await existing.Content.ReadAsStringAsync(token));
+            if (json.RootElement.GetProperty("type").GetString() != "dir") throw new RcloneException(RcloneFailure.Conflict);
+        }
+        else await RequireAsync(created, token);
+    }
+
     private static string ValidateGoogleId(string? id) =>
         !string.IsNullOrEmpty(id) && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
             ? id : throw new IOException("Provider returned an invalid Google Drive ID.");
+
+    public async Task PrepareDirectoriesAsync(CloudConnection destination, IReadOnlyList<RemoteLocation> directories,
+        string expectedBinding, int parallel, Action prepared, CancellationToken token)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedBinding);
+        if (directories.Any(directory => directory.Name != destination.Name || !CanPublishPath(directory.Folder) ||
+            directory.Folder.Length > 0 && !RemoteLocation.ValidRelative(directory.Folder)))
+            throw new IOException("Invalid destination directory.");
+        var requested = directories.GroupBy(directory => directory.Folder, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var directory in requested.Keys)
+        {
+            var path = directory;
+            while (path.Length > 0 && paths.Add(path)) path = Parent(path);
+        }
+        using var metadata = new FolderMetadataCache(destination.Provider == "drive" ? folderCachePath?.Invoke() : null);
+        var (access, _) = await GetVerifiedAccessAsync(destination, expectedBinding, false, token);
+        var resolved = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        if (destination.Provider == "drive") resolved[""] = ValidateGoogleId(access.RootId);
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(parallel, 1, 16), CancellationToken = token };
+        void Completed(string path)
+        {
+            if (requested.TryGetValue(path, out var count))
+                for (var index = 0; index < count; index++) prepared();
+        }
+        Completed("");
+        foreach (var level in paths.GroupBy(path => path.Count(character => character == '/')).OrderBy(group => group.Key))
+        {
+            token.ThrowIfCancellationRequested();
+            if (access.ExpiresAt <= DateTimeOffset.UtcNow.AddMinutes(1))
+                (access, _) = await GetVerifiedAccessAsync(destination, expectedBinding, false, token);
+            if (destination.Provider == "drive")
+            {
+                // Each parent is resolved once in this attempt. List siblings together to avoid
+                // repeating the ancestor walk or issuing one query per sibling folder.
+                var existing = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+                await Parallel.ForEachAsync(level.GroupBy(Parent), options, async (siblings, ct) =>
+                {
+                    var parent = resolved[siblings.Key];
+                    var names = siblings.Select(Name).ToArray();
+                    var found = await RetryDirectoryAsync(destination, expectedBinding, access,
+                        (verified, cancellation) => FindGoogleChildrenAsync(parent, names, verified, cancellation), ct);
+                    foreach (var path in siblings)
+                        if (found.TryGetValue(Name(path), out var id)) existing[path] = id;
+                });
+                await Parallel.ForEachAsync(level, options, async (path, ct) =>
+                {
+                    var parent = resolved[Parent(path)];
+                    var name = Name(path);
+                    var key = FolderMetadataCache.Key(expectedBinding, parent, name);
+                    var remembered = metadata.Get(key);
+                    if (!existing.TryGetValue(path, out var id))
+                    {
+                        // A remembered reservation is only reused after a fresh name lookup.
+                        // Confirm the created object under its expected parent before reuse.
+                        string? reserved = remembered is { Pending: true } ? remembered.Id : null;
+                        id = await RetryDirectoryAsync(destination, expectedBinding, access, async (verified, cancellation) =>
+                        {
+                            // Before creating any missing child, re-resolve the live parent path.
+                            // Cached IDs from earlier levels may have been moved by another client.
+                            if (Parent(path).Length > 0 && await GoogleParentAsync(Parent(path), verified, cancellation) != parent)
+                                throw new RcloneException(RcloneFailure.Conflict);
+                            reserved ??= await GenerateGoogleIdAsync(verified, cancellation);
+                            metadata.Remember(key, reserved, pending: true);
+                            var body = new { id = reserved, name, parents = new[] { parent }, mimeType = "application/vnd.google-apps.folder" };
+                            using var created = await SendAsync(HttpMethod.Post, $"{GoogleApi}/files?supportsAllDrives=true&fields=id",
+                                verified, JsonContent.Create(body), cancellation);
+                            if (created.StatusCode != HttpStatusCode.Conflict) await RequireAsync(created, cancellation);
+                            var actual = await FindGoogleFolderAsync(parent, name, verified, cancellation) ?? throw new RcloneException(RcloneFailure.Transient);
+                            if (actual != reserved) throw new RcloneException(RcloneFailure.Conflict);
+                            return actual;
+                        }, ct);
+                    }
+                    metadata.Remember(key, id, pending: false);
+                    resolved[path] = id;
+                    Completed(path);
+                });
+            }
+            else if (destination.Provider == "yandex")
+            {
+                await Parallel.ForEachAsync(level, options, async (path, ct) =>
+                {
+                    await RetryDirectoryAsync(destination, expectedBinding, access, async (verified, cancellation) =>
+                    {
+                        await EnsureYandexPathAsync((verified.AppFolder ? "app:/" : "disk:/") + path, verified, cancellation);
+                        return true;
+                    }, ct);
+                    Completed(path);
+                });
+            }
+            else throw new NotSupportedException("No folder preparation method for this provider.");
+            metadata.Flush();
+        }
+    }
+
+    private static string Parent(string path) => path.Contains('/') ? path[..path.LastIndexOf('/')] : "";
+    private static string Name(string path) => path[(path.LastIndexOf('/') + 1)..];
+
+    private async Task<T> RetryDirectoryAsync<T>(CloudConnection destination, string expectedBinding, CloudAccess access,
+        Func<CloudAccess, CancellationToken, Task<T>> operation, CancellationToken token)
+    {
+        var refresh = false;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (refresh || access.ExpiresAt <= DateTimeOffset.UtcNow.AddMinutes(1))
+                    (access, _) = await GetVerifiedAccessAsync(destination, expectedBinding, refresh, token);
+                return await operation(access, token);
+            }
+            catch (RcloneException ex) when (attempt < 3 && ex.Failure is RcloneFailure.Transient or RcloneFailure.RateLimited or RcloneFailure.Authentication)
+            {
+                refresh = ex.Failure == RcloneFailure.Authentication;
+                await Task.Delay(ex.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), token);
+            }
+        }
+    }
+
+    private async Task<Dictionary<string, string>> FindGoogleChildrenAsync(string parent, IReadOnlyList<string> names,
+        CloudAccess access, CancellationToken token)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (names.Count == 1)
+        {
+            if (await FindGoogleFolderAsync(parent, names[0], access, token) is { } id) result.Add(names[0], id);
+            return result;
+        }
+        var requested = names.ToHashSet(StringComparer.Ordinal);
+        var query = $"'{parent}' in parents and trashed = false";
+        string? page = null;
+        do
+        {
+            var uri = $"{GoogleApi}/files?q={Uri.EscapeDataString(query)}&fields=nextPageToken,incompleteSearch,files(id,name,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true";
+            if (page is not null) uri += "&pageToken=" + Uri.EscapeDataString(page);
+            using var response = await SendAsync(HttpMethod.Get, uri, access, null, token);
+            await RequireAsync(response, token);
+            using var json = Parse(await response.Content.ReadAsStringAsync(token));
+            if (json.RootElement.TryGetProperty("incompleteSearch", out var incomplete) && incomplete.GetBoolean())
+                throw new RcloneException(RcloneFailure.Transient);
+            foreach (var file in json.RootElement.GetProperty("files").EnumerateArray())
+            {
+                var name = file.GetProperty("name").GetString();
+                if (name is null || !requested.Contains(name)) continue;
+                if (file.GetProperty("mimeType").GetString() != "application/vnd.google-apps.folder" ||
+                    !result.TryAdd(name, ValidateGoogleId(file.GetProperty("id").GetString())))
+                    throw new RcloneException(RcloneFailure.Conflict);
+            }
+            page = json.RootElement.TryGetProperty("nextPageToken", out var next) ? next.GetString() : null;
+        } while (!string.IsNullOrEmpty(page));
+        return result;
+    }
 
     private async Task<string> GenerateGoogleIdAsync(CloudAccess access, CancellationToken token)
     {

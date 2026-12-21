@@ -435,6 +435,8 @@
                 </Grid>
                 <CheckBox Content="Zero Local File Copies" IsChecked="{Binding DefaultZeroCopies, Mode=TwoWay}" />
                 <TextBlock Classes="muted" Text="Direct-cloud streaming uses bounded memory. Mounted drives may cache files. OS paging is outside the app's control." TextWrapping="Wrap" />
+                <CheckBox Content="Remember cloud folder metadata on this device" IsChecked="{Binding PersistFolderMetadata, Mode=TwoWay}" />
+                <TextBlock Classes="caption" Text="Optional Google Drive folder IDs and hashed lookup keys help recover interrupted folder creation. Metadata is revalidated with the provider. No file contents are cached." TextWrapping="Wrap" />
                 <Grid ColumnDefinitions="*,220">
                   <TextBlock Text="Bandwidth cap (MiB/s, 0 = unlimited)" />
                   <ComboBox Grid.Column="1" ItemsSource="{Binding BandwidthChoices}" SelectedItem="{Binding DefaultBandwidth, Mode=TwoWay}" />

@@ -138,9 +138,16 @@ public sealed class RcloneTests : IDisposable
             await worker.CancelAsync(id, true, timeout.Token);
             await Wait(id, JobState.Stopped);
             runner.BlockPublication = false;
-            await worker.ResumeAsync(id, timeout.Token);
+            await Assert.ThrowsAsync<IOException>(() => worker.ResumeWithBufferAsync(id, 257, timeout.Token));
+            await worker.ResumeWithBufferAsync(id, 128, timeout.Token);
             var verified = await Wait(id, JobState.Verified);
             Assert.Equal(2, verified.Result!.FilesVerified);
+            Assert.Equal(128, verified.Request.BufferMiB);
+            Assert.Equal(128, runner.LastChunkMiB);
+            var tunedPlan = await worker.GetPlanAsync(id, timeout.Token);
+            Assert.Equal(plan.Files.Select(file => file.RelativePath), tunedPlan.Files.Select(file => file.RelativePath));
+            Assert.Equal(plan.SourceAccountBinding, tunedPlan.SourceAccountBinding);
+            Assert.Equal(plan.DestinationAccountBinding, tunedPlan.DestinationAccountBinding);
             Assert.Single(runner.Published);
             await worker.VerifyAsync(id, timeout.Token);
             var verifiedAgain = await Wait(id, JobState.Verified);

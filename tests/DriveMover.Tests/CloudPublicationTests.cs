@@ -228,13 +228,104 @@ public sealed class CloudPublicationTests : IDisposable
 
     private static HttpResponseMessage Folder() => Json("""{"files":[{"id":"folder-id","mimeType":"application/vnd.google-apps.folder"}]}""");
 
+    [Fact]
+    public async Task GoogleFolderPreparationBatchesSiblingsAndChecksIndependentParentsConcurrently()
+    {
+        var reader = new SyntheticReader();
+        var lookups = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var independent = 0;
+        var bothParents = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var handler = new Handler(async (request, token) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var query = ParseQuery(request.RequestUri!)["q"];
+            lookups.Add(query);
+            if (query.StartsWith("'root'", StringComparison.Ordinal))
+                return Json("""{"files":[{"name":"a","id":"a-id","mimeType":"application/vnd.google-apps.folder"},{"name":"b","id":"b-id","mimeType":"application/vnd.google-apps.folder"}]}""");
+            Assert.True(query.StartsWith("'a-id'", StringComparison.Ordinal) || query.StartsWith("'b-id'", StringComparison.Ordinal));
+            if (Interlocked.Increment(ref independent) == 2) bothParents.TrySetResult();
+            await bothParents.Task.WaitAsync(token);
+            return Json("""{"files":[{"name":"one","id":"one-id","mimeType":"application/vnd.google-apps.folder"},{"name":"two","id":"two-id","mimeType":"application/vnd.google-apps.folder"}]}""");
+        });
+        var publisher = Publisher(handler, reader);
+        var connection = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(connection, timeout.Token);
+        var paths = new[] { "", "a", "b", "a/one", "a/two", "b/one", "b/two" }.Select(path => new RemoteLocation("google", path)).ToArray();
+        var completed = 0;
+        await publisher.PrepareDirectoriesAsync(connection, paths, binding, 2, () => Interlocked.Increment(ref completed), timeout.Token);
+        Assert.Equal(paths.Length, completed);
+        Assert.Equal(3, lookups.Count);
+        Assert.Equal(2, independent);
+    }
+
+    [Fact]
+    public async Task PersistentFolderReservationSurvivesInterruptionAndIsRevalidatedBeforeCreation()
+    {
+        var reader = new SyntheticReader();
+        var cache = Path.Combine(_root, "folder-metadata.json");
+        var config = Path.Combine(_root, "synthetic.conf");
+        File.WriteAllText(config, "");
+        var generated = 0;
+        var created = false;
+        var interrupted = true;
+        var handler = new Handler(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds"))
+            {
+                generated++;
+                return Json("""{"ids":["reserved-id"]}""");
+            }
+            if (request.Method == HttpMethod.Get)
+                return created ? Json("""{"files":[{"id":"reserved-id","mimeType":"application/vnd.google-apps.folder"}]}""") : Json("""{"files":[]}""");
+            Assert.Equal(HttpMethod.Post, request.Method);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Assert.Equal("reserved-id", body.RootElement.GetProperty("id").GetString());
+            if (interrupted) throw new OperationCanceledException();
+            created = true;
+            return Json("""{"id":"reserved-id"}""");
+        });
+        var client = new HttpClient(handler);
+        CloudPublisher Open() => new(reader, new CloudConnections(reader, config), client, () => cache);
+        var destination = new CloudConnection("google", "drive", "drive");
+        var first = Open();
+        var binding = await first.GetAccountBindingAsync(destination, default);
+        RemoteLocation[] folders = [new("google", "sensitive-folder-name")];
+        await Assert.ThrowsAsync<OperationCanceledException>(() => first.PrepareDirectoriesAsync(destination, folders, binding, 1, () => { }, default));
+        var stored = await File.ReadAllTextAsync(cache);
+        Assert.DoesNotContain("sensitive-folder-name", stored);
+        Assert.Contains("reserved-id", stored);
+        interrupted = false;
+        await Open().PrepareDirectoriesAsync(destination, folders, binding, 1, () => { }, default);
+        Assert.True(created);
+        Assert.Equal(1, generated);
+        Assert.Contains("\"Pending\":false", await File.ReadAllTextAsync(cache));
+    }
+
+    [Fact]
+    public async Task BatchFolderPreparationRejectsDuplicateNamesBeforeCreatingChildren()
+    {
+        var reader = new SyntheticReader();
+        var handler = new Handler((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Task.FromResult(Json("""{"files":[{"name":"a","id":"a-id","mimeType":"application/vnd.google-apps.folder"},{"name":"a","id":"other-id","mimeType":"application/vnd.google-apps.folder"}]}"""));
+        });
+        var publisher = Publisher(handler, reader);
+        var connection = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(connection, default);
+        var error = await Assert.ThrowsAsync<RcloneException>(() => publisher.PrepareDirectoriesAsync(connection,
+            [new("google", "a"), new("google", "b")], binding, 2, () => { }, default));
+        Assert.Equal(RcloneFailure.Conflict, error.Failure);
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
         Func<string, string?>? accountIdentity = null, Func<string, string?>? appRootIdentity = null) : HttpMessageHandler
     {
         public List<string> Requests { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            lock (Requests) Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
             if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath is "/drive/v3/about" or "/v1/disk")
             {
                 var access = request.Headers.Authorization?.Parameter ?? throw new InvalidOperationException("Missing synthetic authorization.");

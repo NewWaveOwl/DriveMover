@@ -191,6 +191,7 @@ public sealed class MainViewModel : Bindable
                 DefaultMemoryBudgetMiB = saved.MemoryBudgetMiB; DefaultEngine = saved.Engine;
                 DefaultZeroCopies = saved.ZeroLocalFileCopies; DefaultBandwidth = saved.BandwidthLimitMiB;
                 DefaultApiRate = saved.ApiRequestsPerSecond; _easyMode = saved.EasyMode;
+                PersistFolderMetadata = saved.PersistFolderMetadata;
                 NeedsModeChoice = !saved.ModeSelected;
             }
             catch (IOException ex) { Notice = ex.Message; }
@@ -239,6 +240,7 @@ public sealed class MainViewModel : Bindable
     public EnginePreference DefaultEngine { get; set; } = EnginePreference.Automatic;
     public int DefaultBandwidth { get; set; }
     public int DefaultApiRate { get; set; }
+    public bool PersistFolderMetadata { get; set; }
     private bool _easyMode = true;
     public bool NeedsModeChoice { get; private set; }
     public bool EasyMode => _easyMode;
@@ -264,7 +266,7 @@ public sealed class MainViewModel : Bindable
         try
         {
             Runtime.Settings.Save(new(DefaultEngine, DefaultBufferMiB, DefaultParallelTransfers, DefaultMemoryBudgetMiB,
-                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice));
+                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice, PersistFolderMetadata));
             Notice = "Transfer preferences saved.";
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { Notice = ex.Message; }
