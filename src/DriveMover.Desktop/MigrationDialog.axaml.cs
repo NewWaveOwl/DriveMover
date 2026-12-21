@@ -161,7 +161,7 @@ public partial class MigrationDialog : Window
                 $"{JobViewModel.FormatBytes(plan.TransferBytes)} to copy · {plan.IdenticalFiles:N0} identical · {plan.SkippedEntries:N0} filtered entries\n" +
                 $"{plan.Conflicts:N0} conflicts · {replacements:N0} replacements · " +
                 $"Space: {(plan.AvailableBytes.HasValue ? JobViewModel.FormatBytes(plan.AvailableBytes.Value) : "Unknown")}\n" +
-                $"Effective workers: {plan.EffectiveParallelTransfers} × {request.BufferMiB} MiB (budget {request.MemoryBudgetMiB} MiB)\n" +
+                $"Effective workers: {plan.EffectiveParallelTransfers} × {(MigrationRouter.UsesDoubleBuffering(plan.Request) ? "2 × " : "")}{request.BufferMiB} MiB (budget {request.MemoryBudgetMiB} MiB)\n" +
                 $"Bandwidth cap: {request.BandwidthLimitMiB} MiB/s · API cap: {request.ApiRequestsPerSecond}/s (0 = unlimited)\n" +
                 (plan.CanStart ? "Ready for review. Write access will be checked at start." : "Blocked. Resolve the listed problems.");
             PlanIssues.Text = string.Join("\n", plan.Issues.Take(6).Select(issue => $"{(issue.IsBlocking ? "Blocked" : "Note")}: {issue.Message}"));

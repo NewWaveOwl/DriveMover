@@ -160,7 +160,7 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
         {
         Console.WriteLine($"Selected {plan.Files.Count:N0} files ({plan.TotalBytes:N0} bytes), {plan.SkippedEntries:N0} skipped entries.");
         Console.WriteLine($"To transfer: {plan.TransferBytes:N0} bytes. Identical: {plan.IdenticalFiles}. Conflicts: {plan.Conflicts}.");
-        Console.WriteLine($"Workers: {plan.EffectiveParallelTransfers} × {request.BufferMiB} MiB. {(RemoteLocation.IsRemote(request.DestinationPath) ? "Provider" : "Filesystem")} free space: {plan.AvailableBytes?.ToString("N0") ?? "unknown"}.");
+        Console.WriteLine($"Workers: {plan.EffectiveParallelTransfers} × {(MigrationRouter.UsesDoubleBuffering(plan.Request) ? "2 × " : "")}{request.BufferMiB} MiB. {(RemoteLocation.IsRemote(request.DestinationPath) ? "Provider" : "Filesystem")} free space: {plan.AvailableBytes?.ToString("N0") ?? "unknown"}.");
         foreach (var issue in plan.Issues)
             Console.WriteLine($"{(issue.IsBlocking ? "BLOCKED" : "NOTE")}: {issue.Path}: {issue.Message}");
         foreach (var file in plan.Files.Where(file => args[0] == "plan" || file.Disposition != FileDisposition.Copy))

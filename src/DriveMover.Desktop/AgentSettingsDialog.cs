@@ -8,6 +8,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using DriveMover.Infrastructure;
+using DriveMover.Application;
 using Microsoft.Data.Sqlite;
 
 namespace DriveMover.Desktop;
@@ -196,7 +197,7 @@ public sealed class AgentSettingsDialog : Window
         var details = Label($"Source: {request.SourcePath}\nDestination: {request.DestinationPath}\n" +
             $"Copy · Preserve existing files · Zero Local File Copies: {request.ZeroLocalFileCopies}\n" +
             $"{plan.Files.Count:N0} files · {plan.TotalBytes:N0} bytes · {plan.Conflicts:N0} conflicts · {plan.SkippedEntries:N0} skipped\n" +
-            $"Buffer: {request.BufferMiB} MiB · RAM budget: {request.MemoryBudgetMiB} MiB · Parallel: {plan.EffectiveParallelTransfers}/{request.ParallelTransfers}\n" +
+            $"Buffer: {(MigrationRouter.UsesDoubleBuffering(request) ? "2 × " : "")}{request.BufferMiB} MiB · RAM budget: {request.MemoryBudgetMiB} MiB · Parallel: {plan.EffectiveParallelTransfers}/{request.ParallelTransfers}\n" +
             $"Bandwidth: {request.BandwidthLimitMiB} MiB/s · API: {request.ApiRequestsPerSecond}/s\n" +
             $"Expires: {reviewed.Header.ExpiresAt.ToLocalTime():g}\nPlan: {reviewed.Header.Id}\nDigest: {reviewed.Header.Digest}");
         var files = WrappedList();

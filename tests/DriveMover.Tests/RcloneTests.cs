@@ -58,10 +58,12 @@ public sealed class RcloneTests : IDisposable
         var result = await engine.ExecutePlanAsync(plan);
         Assert.True(result.ProviderVerified);
         Assert.Equal(64, runner.LastChunkMiB);
+        Assert.True(runner.LastDoubleBuffered);
         Assert.Single(runner.Published);
 
         var constrained = await engine.PlanAsync(request with { BufferMiB = 256, ParallelTransfers = 16 });
         Assert.Equal(2, constrained.EffectiveParallelTransfers);
+        Assert.False(MigrationRouter.UsesDoubleBuffering(constrained.Request));
         Assert.Throws<ArgumentOutOfRangeException>(() => MigrationRouter.ValidateResources(request with { BufferMiB = 257 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => MigrationRouter.ValidateResources(request with { MemoryBudgetMiB = 32 }));
     }
@@ -540,6 +542,7 @@ public sealed class RcloneTests : IDisposable
         public List<string[]> Commands { get; } = [];
         public List<PlannedFile> Published { get; } = [];
         public int LastChunkMiB { get; private set; }
+        public bool LastDoubleBuffered { get; private set; }
         public int PublicationAttempts { get; private set; }
         public bool WrongCopiedHash { get; init; }
         public bool DuplicateAfterPublication { get; init; }
@@ -600,11 +603,12 @@ public sealed class RcloneTests : IDisposable
             (await RunAsync(["mkdir", directory.Argument], token)).RequireSuccess();
         }
 
-        public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
+        public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null, bool doubleBuffered = false)
         {
             Assert.Equal(AccountBinding, expectedBinding);
             Assert.Equal(SourceBinding, expectedSourceBinding);
             LastChunkMiB = chunkMiB;
+            LastDoubleBuffered = doubleBuffered;
             token.ThrowIfCancellationRequested();
             PublicationStarted.TrySetResult();
             if (BlockPublication) await Task.Delay(Timeout.InfiniteTimeSpan, token);

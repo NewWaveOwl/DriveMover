@@ -231,6 +231,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         // parallel count by the payload memory budget. Integer MiB also satisfies
         // Google Drive's resumable-upload chunk alignment.
         var chunk = fresh.Request.BufferMiB;
+        var doubleBuffered = MigrationRouter.UsesDoubleBuffering(fresh.Request);
         var progressLock = new object();
         try
         {
@@ -259,7 +260,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                     retryAt = TransferLimits.RetryAt;
                     Report(MigrationPhase.Retrying, alreadyVerified + copied, identicalFiles);
                 }
-            }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding);
+            }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding, doubleBuffered);
             OnProgress(file.Length);
         });
         }

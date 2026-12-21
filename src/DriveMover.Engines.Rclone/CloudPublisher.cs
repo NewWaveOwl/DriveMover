@@ -23,7 +23,8 @@ public interface ICloudPublisher
         }
     }
     Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
-        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null);
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null,
+        bool doubleBuffered = false);
 }
 
 /// <summary>Provider create-only publication; Rclone reads the source through a bounded pipe.</summary>
@@ -44,7 +45,8 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         !path.Any(c => c is '‛' or '\uFFFD' || c is >= '\u2400' and <= '\u2426' || c is >= '\uFF01' and <= '\uFF5E');
 
     public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
-        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null,
+        bool doubleBuffered = false)
     {
         var source = RemoteLocation.Parse(file.SourcePath);
         var target = RemoteLocation.Parse(file.DestinationPath);
@@ -82,7 +84,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                     googleParent ??= await GoogleParentAsync(parent, access, token);
                     googleId ??= await GenerateGoogleIdAsync(access, token);
                     if (attempt > 0 && await GoogleAlreadyCreatedAsync(googleId, file, name, googleParent, access, token)) { progress(file.Length); return; }
-                    await UploadGoogleAsync(sourceReader, source, file, name, googleParent, googleId, access, chunkMiB, progress, token);
+                    await UploadGoogleAsync(sourceReader, source, file, name, googleParent, googleId, access, chunkMiB, doubleBuffered, progress, token);
                 }
                 else if (destination.Provider == "yandex")
                 {
@@ -101,7 +103,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                     if (!stageUploaded)
                     {
                         DriveMover.Application.TransferLimits.RecordRecovery(new RemoteLocation(target.Name, stageFolder).ToString());
-                        await UploadYandexStageAsync(sourceReader, source, file, stage, access, chunkMiB, progress, token);
+                        await UploadYandexStageAsync(sourceReader, source, file, stage, access, chunkMiB, doubleBuffered, progress, token);
                         stageUploaded = true;
                     }
                     await MoveYandexAsync(stage, final, access, token);
@@ -522,7 +524,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
     }
 
     private async Task UploadGoogleAsync(IRcloneRunner sourceReader, RemoteLocation source, PlannedFile file, string name, string parent, string id,
-        CloudAccess access, int chunkMiB, Action<long> progress, CancellationToken token)
+        CloudAccess access, int chunkMiB, bool doubleBuffered, Action<long> progress, CancellationToken token)
     {
         var metadata = new { id, name, parents = new[] { parent }, mimeType = "application/octet-stream", modifiedTime = file.ModifiedUtc };
         if (file.Length == 0)
@@ -543,21 +545,16 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         await RequireAsync(initialized, token);
         var session = ValidateLink(initialized.Headers.Location, "www.googleapis.com", "upload.googleapis.com");
 
-        await sourceReader.ReadFileAsync(source, async (stream, ct) =>
+        using var sourceCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        await sourceReader.ReadFileAsync(source, async (stream, _) =>
         {
-            var buffer = new byte[(int)Math.Min(file.Length, chunkMiB * 1024 * 1024L)];
-            long offset = 0;
-            while (offset < file.Length)
+            await TransferChunksAsync(stream, file.Length, chunkMiB * 1024 * 1024, doubleBuffered, sourceCancellation, async (buffer, offset, ct) =>
             {
-                var size = (int)Math.Min(buffer.Length, file.Length - offset);
-                await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct);
-                if (offset + size == file.Length) await RequireEofAsync(stream, ct);
-                using var content = new TrackedChunkContent(buffer, size);
+                using var content = new TrackedChunkContent(buffer);
                 content.Headers.ContentType = new("application/octet-stream");
-                content.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + size - 1, file.Length);
-                await DriveMover.Application.TransferLimits.BandwidthAsync(size, ct);
+                content.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + buffer.Length - 1, file.Length);
                 using var uploaded = await SendAsync(HttpMethod.Put, session.AbsoluteUri, access, content, ct);
-                offset += size;
+                offset += buffer.Length;
                 if (offset == file.Length) await RequireAsync(uploaded, ct);
                 else
                 {
@@ -569,27 +566,28 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                         throw new RcloneException(RcloneFailure.Transient);
                 }
                 progress(offset);
-            }
-        }, token);
+            }, token);
+        }, sourceCancellation.Token);
     }
 
     private async Task UploadYandexStageAsync(IRcloneRunner sourceReader, RemoteLocation source, PlannedFile file, string stage,
-        CloudAccess access, int chunkMiB, Action<long> progress, CancellationToken token)
+        CloudAccess access, int chunkMiB, bool doubleBuffered, Action<long> progress, CancellationToken token)
     {
         using var prepared = await SendAsync(HttpMethod.Get,
             $"{YandexApi}/resources/upload?path={Uri.EscapeDataString(stage)}&overwrite=false", access, null, token);
         await RequireAsync(prepared, token);
         using var upload = Parse(await prepared.Content.ReadAsStringAsync(token));
         var href = ValidateYandexUploadLink(upload.RootElement.GetProperty("href").GetString());
+        using var sourceCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         await sourceReader.ReadFileAsync(source, async (stream, ct) =>
         {
             if (file.Length == 0) await RequireEofAsync(stream, ct);
-            using var content = new ExactStreamContent(stream, file.Length, chunkMiB * 1024 * 1024, progress);
+            using var content = new ExactStreamContent(stream, file.Length, chunkMiB * 1024 * 1024, doubleBuffered, sourceCancellation, progress);
             content.Headers.ContentType = new("application/octet-stream");
             // The signed upload URL authenticates itself. Never attach the account token to it.
-            using var sent = await SendAsync(HttpMethod.Put, href.AbsoluteUri, null, content, ct);
-            await RequireAsync(sent, ct);
-        }, token);
+            using var sent = await SendAsync(HttpMethod.Put, href.AbsoluteUri, null, content, token);
+            await RequireAsync(sent, token);
+        }, sourceCancellation.Token);
         if (upload.RootElement.TryGetProperty("operation_id", out var operation) && !string.IsNullOrWhiteSpace(operation.GetString()))
             await WaitYandexAsync(new Uri($"{YandexApi}/operations/{Uri.EscapeDataString(operation.GetString()!)}"), access, token);
         for (var attempt = 0; attempt < 6; attempt++)
@@ -688,16 +686,79 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
         }
     }
 
-    private sealed class TrackedChunkContent(byte[] buffer, int count) : HttpContent
+    // At most two payload arrays exist for one file. The next read owns its buffer
+    // until complete; the current upload owns the other until the provider acknowledges it.
+    private static async Task TransferChunksAsync(Stream source, long length, int chunkSize, bool doubleBuffered,
+        CancellationTokenSource sourceCancellation, Func<ReadOnlyMemory<byte>, long, CancellationToken, Task> send,
+        CancellationToken token)
     {
-        protected override bool TryComputeLength(out long length) { length = count; return true; }
+        if (length == 0) return;
+        var current = new byte[(int)Math.Min(length, chunkSize)];
+        byte[]? spare = doubleBuffered && length > current.Length
+            ? new byte[(int)Math.Min(length - current.Length, chunkSize)] : null;
+        async Task FillAsync(byte[] buffer, long offset)
+        {
+            var size = (int)Math.Min(buffer.Length, length - offset);
+            await source.ReadExactlyAsync(buffer.AsMemory(0, size), sourceCancellation.Token);
+            if (offset + size == length) await RequireEofAsync(source, sourceCancellation.Token);
+        }
+
+        long offset = 0;
+        await FillAsync(current, offset);
+        while (offset < length)
+        {
+            var size = (int)Math.Min(current.Length, length - offset);
+            var nextOffset = offset + size;
+            var readAhead = spare is not null && nextOffset < length ? FillAsync(spare, nextOffset) : null;
+            try { await send(current.AsMemory(0, size), offset, token); }
+            catch
+            {
+                // Abort an outstanding pipe read before unwinding or retrying. Keep the
+                // destination error (quota, conflict, cancellation, etc.) as the primary error.
+                if (readAhead is not null)
+                {
+                    if (!readAhead.IsCompleted)
+                    {
+                        try { await sourceCancellation.CancelAsync(); }
+                        catch (AggregateException) { }
+                    }
+                    try { await readAhead; }
+                    catch (Exception) { /* The original upload failure takes precedence. */ }
+                }
+                throw;
+            }
+            offset = nextOffset;
+            if (offset == length) break;
+            if (readAhead is not null)
+            {
+                await readAhead;
+                (current, spare) = (spare!, current);
+            }
+            else await FillAsync(current, offset);
+        }
+    }
+
+    // Record bytes as the HTTP connection accepts them, rather than crediting a
+    // whole resumable chunk at once. The same slices honor the configured bandwidth cap.
+    private static async Task WriteTrackedAsync(Stream destination, ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        const int sliceSize = 1024 * 1024;
+        for (var offset = 0; offset < buffer.Length; offset += sliceSize)
+        {
+            var size = Math.Min(sliceSize, buffer.Length - offset);
+            await DriveMover.Application.TransferLimits.BandwidthAsync(size, token);
+            await destination.WriteAsync(buffer.Slice(offset, size), token);
+            DriveMover.Application.TransferLimits.RecordSent(size);
+        }
+    }
+
+    private sealed class TrackedChunkContent(ReadOnlyMemory<byte> buffer) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length) { length = buffer.Length; return true; }
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
             SerializeToStreamAsync(stream, context, CancellationToken.None);
-        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
-        {
-            await stream.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
-            DriveMover.Application.TransferLimits.RecordSent(count);
-        }
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken) =>
+            WriteTrackedAsync(stream, buffer, cancellationToken);
     }
 
     private static async Task RequireAsync(HttpResponseMessage response, CancellationToken token)
@@ -750,7 +811,8 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
 
     private sealed class PrematureSourceEndException() : EndOfStreamException("Source stream ended before the reviewed size.");
 
-    private sealed class ExactStreamContent(Stream source, long length, int bufferSize, Action<long> report) : HttpContent
+    private sealed class ExactStreamContent(Stream source, long length, int bufferSize, bool doubleBuffered,
+        CancellationTokenSource sourceCancellation, Action<long> report) : HttpContent
     {
         protected override bool TryComputeLength(out long computed) { computed = length; return true; }
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
@@ -758,21 +820,16 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
 
         protected override async Task SerializeToStreamAsync(Stream destination, TransportContext? context, CancellationToken token)
         {
-            var buffer = new byte[(int)Math.Min(length, bufferSize)];
-            long sent = 0;
-            if (length == 0) await RequireEofAsync(source, token);
-            while (sent < length)
+            using var registration = token.Register(() => sourceCancellation.Cancel());
+            try
             {
-                var size = (int)Math.Min(buffer.Length, length - sent);
-                try { await source.ReadExactlyAsync(buffer.AsMemory(0, size), token); }
-                catch (EndOfStreamException) { throw new PrematureSourceEndException(); }
-                if (sent + size == length) await RequireEofAsync(source, token);
-                await DriveMover.Application.TransferLimits.BandwidthAsync(size, token);
-                await destination.WriteAsync(buffer.AsMemory(0, size), token);
-                DriveMover.Application.TransferLimits.RecordSent(size);
-                sent += size;
-                report(sent);
+                await TransferChunksAsync(source, length, bufferSize, doubleBuffered, sourceCancellation, async (buffer, offset, ct) =>
+                {
+                    await WriteTrackedAsync(destination, buffer, ct);
+                    report(offset + buffer.Length);
+                }, token);
             }
+            catch (EndOfStreamException) { throw new PrematureSourceEndException(); }
         }
     }
 }

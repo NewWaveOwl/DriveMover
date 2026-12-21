@@ -59,7 +59,7 @@ Job status and listings expose `inspectionStage`, `inspectedEntries`, and `inspe
 
 For direct cloud routes, `zeroLocalFileCopies` defaults to `true`. The strict route requires two supported direct provider endpoints and uses the existing bounded-memory streaming and verified publication engine. Filesystem copies require explicitly choosing `false` and separate source/destination grants. Cloud-mounted filesystem behavior is controlled by its provider client.
 
-The optional `bufferMiB` (1–256), `parallelTransfers` (1–16) and `memoryBudgetMiB` (up to 4096) parameters default to 8, 2 and 64. Direct cloud transfers use the reviewed buffer as their upload chunk size. Effective parallelism is limited by the RAM budget divided by the buffer size. The plan response and review dialog show these settings. A new reviewed plan is required to change an existing migration's settings.
+The optional `bufferMiB` (1–256), `parallelTransfers` (1–16) and `memoryBudgetMiB` (up to 4096) parameters default to 8, 2 and 64. Direct cloud transfers use the reviewed buffer as their upload chunk size. Effective parallelism is limited by the RAM budget divided by the buffer size. If the budget covers two buffers for every effective worker, `doubleBuffered` is true and the next source chunk can be downloaded during the current upload. The plan response and review dialog show these settings. Agent operations use the stored reviewed settings; a local user can explicitly retune the buffer on a paused copy retry.
 
 ## Data and permissions
 

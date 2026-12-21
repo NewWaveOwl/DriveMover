@@ -47,7 +47,7 @@ public sealed record DriveCard(StorageEndpoint Endpoint)
 public sealed class JobViewModel(MigrationRequest request, string sourceName, string destinationName) : Bindable
 {
     public Guid Id { get; init; }
-    public MigrationRequest Request { get; } = request;
+    public MigrationRequest Request { get; internal set; } = request;
     public string SourceName { get; } = sourceName;
     public string DestinationName { get; } = destinationName;
     public string? AgentName { get; set; }
@@ -385,7 +385,15 @@ public sealed class MainViewModel : Bindable
     public string FileCount => _current?.ProgressCount ?? "0 / 0 files";
     public bool InspectionTimingVisible => _current?.InspectionTimingVisible == true;
     public string InspectionTimingText => _current?.InspectionTimingText ?? "";
-    public string EngineSummary => _current is null ? "Automatic engine · 64 MiB buffer" : $"{_current.Engine} · {_current.Request.BufferMiB} MiB buffer";
+    public string EngineSummary
+    {
+        get
+        {
+            if (_current is null) return "Automatic engine · 64 MiB buffer";
+            var doubleBuffered = MigrationRouter.UsesDoubleBuffering(_current.Request);
+            return $"{_current.Engine} · {(doubleBuffered ? "2 × " : "")}{_current.Request.BufferMiB} MiB buffer{(doubleBuffered ? "s" : "")}";
+        }
+    }
     public string ZeroSummary => _current?.Request.ZeroLocalFileCopies == true ? "Zero Local File Copies: ON" : "Zero Local File Copies: OFF";
     public string ActionLabel => _current is null ? "Start migration" : _current.Action;
     public string StorageHeading => Preview ? "Storage check passed" : "Detected drives";
@@ -548,6 +556,7 @@ public sealed class MainViewModel : Bindable
             if (append) Jobs.Add(job); else Jobs.Insert(0, job);
         }
         job.Result = snapshot.Result;
+        job.Request = snapshot.Request;
         job.AgentName = snapshot.AgentName;
         job.VerifyOnly = snapshot.VerifyOnly;
         job.Telemetry = snapshot.Telemetry;

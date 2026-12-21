@@ -7,7 +7,8 @@ namespace DriveMover.Infrastructure;
 public sealed record AgentScopeInfo(string Path, bool Read, bool Write, string Route);
 public sealed record AgentPlanInfo(Guid PlanId, string Digest, string Source, string Destination, int Files, long Bytes,
     int Conflicts, int BlockingIssues, bool ZeroLocalFileCopies, DateTimeOffset ExpiresAt, string Status,
-    int BufferMiB = 8, int ParallelTransfers = 2, int MemoryBudgetMiB = 64, int EffectiveParallelTransfers = 2);
+    int BufferMiB = 8, int ParallelTransfers = 2, int MemoryBudgetMiB = 64, int EffectiveParallelTransfers = 2,
+    bool DoubleBuffered = false);
 public sealed record AgentJobInfo(Guid JobId, string State, string Phase, long TotalBytes, long SentBytes, long VerifiedBytes,
     int TotalFiles, int VerifiedFiles, double BytesPerSecond, double? EtaSeconds, int RetryCount, int VerificationIssues,
     bool? ProviderVerified, string? Error, string? RecoveryWarning = null,
@@ -58,7 +59,7 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
             return new(header.Id, header.Digest, header.Source, header.Destination, header.Files, header.Bytes,
                 header.Conflicts, header.BlockingIssues, header.ZeroLocalFileCopies, header.ExpiresAt,
                 plan.CanStart ? "approval_required" : "blocked", plan.Request.BufferMiB, plan.Request.ParallelTransfers,
-                plan.Request.MemoryBudgetMiB, plan.EffectiveParallelTransfers);
+                plan.Request.MemoryBudgetMiB, plan.EffectiveParallelTransfers, MigrationRouter.UsesDoubleBuffering(plan.Request));
         }
         catch (Exception ex) when (ex is AgentAccessException or ArgumentException or IOException or NotSupportedException or
             HttpRequestException or TimeoutException or UnauthorizedAccessException)

@@ -425,7 +425,7 @@
                   <ComboBox Grid.Column="1" ItemsSource="{Binding EngineChoices}" SelectedItem="{Binding DefaultEngine, Mode=TwoWay}" />
                 </Grid>
                 <Grid ColumnDefinitions="*,220">
-                  <StackPanel Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><TextBlock Classes="caption" Text="Reusable memory per transfer." /></StackPanel>
+                  <StackPanel Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><TextBlock Classes="caption" Text="Direct cloud transfers use two buffers per file when the RAM budget allows." TextWrapping="Wrap" /></StackPanel>
                   <ComboBox Grid.Column="1" ItemsSource="{Binding BufferChoices}" SelectedItem="{Binding DefaultBufferMiB, Mode=TwoWay}" />
                 </Grid>
                 <Grid ColumnDefinitions="*,220">
