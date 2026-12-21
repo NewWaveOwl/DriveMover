@@ -259,6 +259,15 @@ public partial class MainWindow : Window
         if (await dialog.ShowDialog<bool>(this)) await _viewModel.StopJobAsync(job);
     }
     private void SaveSettingsClick(object? sender, RoutedEventArgs e) => _viewModel.SaveSettings();
+    private async void AgentSettingsClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview)
+        {
+            await ShowInformationAsync("Agent integration", "Launch DriveMover normally to configure a local agent profile.");
+            return;
+        }
+        await new AgentSettingsDialog(_viewModel.Runtime, _viewModel.Drives.Select(drive => drive.Path).ToArray()).ShowDialog(this);
+    }
     private async void DiagnosticsClick(object? sender, RoutedEventArgs e)
     {
         if (_viewModel.Preview) return;

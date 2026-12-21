@@ -55,6 +55,8 @@ Install Rclone and authorize Google Drive or Yandex Disk from the Connections sc
 
 See [worker queue, settings and automation](docs/worker-queue.md) for transfer controls, JSON CLI usage, reports, throttling and the opt-in sandbox test workflow.
 
+Connect compatible local agents through [MCP agent integration](docs/mcp.md). Create a disabled-by-default profile, grant exact read/write roots, review immutable copy plans and monitor agent jobs from Easy or Pro mode.
+
 ## Project links
 
 - [GitHub Project board](https://github.com/users/NewWaveOwl/projects/6)
