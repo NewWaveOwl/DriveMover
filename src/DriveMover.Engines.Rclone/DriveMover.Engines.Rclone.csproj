@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.13" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <InternalsVisibleTo Include="DriveMover.Tests" />
     <ProjectReference Include="..\DriveMover.Application\DriveMover.Application.csproj" />
     <ProjectReference Include="..\DriveMover.Domain\DriveMover.Domain.csproj" />
