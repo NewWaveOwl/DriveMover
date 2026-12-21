@@ -56,6 +56,7 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public IReadOnlyList<PlanIssue> VerificationIssues { get; set; } = [];
     public string? ReviewedPlanSummary { get; set; }
     public bool CleanupComplete { get; set; }
+    public bool VerifyOnly { get; set; }
     public bool CanCleanup => Status == "Verified" && !CleanupComplete && Request.Action == MigrationAction.MoveAfterVerification &&
         Result is { FilesVerified: > 0, ReceiptCount: > 0 };
 
@@ -72,7 +73,8 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public bool CanStop => CanPause || Status is "Pausing" or "Paused" or "Blocked";
     public bool CanAct => Status is not ("Pausing" or "Stopping");
     public string Action => Status is "Pausing" or "Stopping" ? Status + "…" :
-        CanPause ? "Pause" : CanResume ? (Status == "Stopped" || Status == "Failed" || Status == "Unverified" ? "Retry" : "Resume") : "Details";
+        CanPause ? "Pause" : CanResume ? (VerifyOnly ? "Retry copy" :
+            Status == "Stopped" || Status == "Failed" || Status == "Unverified" ? "Retry" : "Resume") : "Details";
     public JobTelemetry? Telemetry { get; set; }
     public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits";
     public string RetryTime => Telemetry?.RetryAt is { } time ? $"Retry at {time.ToLocalTime():T}" : "";
@@ -413,6 +415,7 @@ public sealed class MainViewModel : Bindable
             if (append) Jobs.Add(job); else Jobs.Insert(0, job);
         }
         job.Result = snapshot.Result;
+        job.VerifyOnly = snapshot.VerifyOnly;
         job.Telemetry = snapshot.Telemetry;
         job.Update(snapshot.Progress, snapshot.Telemetry?.BytesPerSecond ?? 0);
         if (snapshot.State != JobState.Running) job.SetStatus(snapshot.State.ToString(), snapshot.Error);

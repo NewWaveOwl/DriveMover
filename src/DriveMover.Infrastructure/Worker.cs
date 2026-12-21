@@ -241,7 +241,9 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                 case "resume":
                 case "verify":
                     var existing = store.Get(request.Id) ?? throw new IOException("Worker job is missing.");
-                    var verifyOnly = request.Command == "verify" || existing.VerifyOnly;
+                    // Each command selects the next operation independently of the last attempt.
+                    // Resume always retries the reviewed transfer; verify is read-only.
+                    var verifyOnly = request.Command == "verify";
                     if (existing.State is JobState.Queued or JobState.Running)
                     {
                         if (existing.VerifyOnly != verifyOnly) throw new IOException("The job has already been scheduled for another operation.");
@@ -341,6 +343,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             {
                 if (_active != active) return;
                 var previous = active.Current.Progress.Phase;
+                progress = progress with { TotalBytes = job.Plan.TotalBytes, TotalFiles = job.Plan.Files.Count };
                 if (active.Current.State == JobState.Pausing) progress = progress with { Phase = MigrationPhase.Pausing };
                 if (active.Current.State == JobState.Stopping) progress = progress with { Phase = MigrationPhase.Stopping };
                 active.Current = active.Current with { Progress = progress };

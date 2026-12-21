@@ -235,7 +235,7 @@ public partial class MainWindow : Window
             var close = new Button { Content = "Close" };
             var json = new Button { Content = "Export JSON" };
             var csv = new Button { Content = "Export CSV" };
-            var verify = new Button { Content = "Verify again", IsEnabled = job.Status is "Verified" or "Unverified" or "Stopped" or "Failed" };
+            var verify = new Button { Content = "Verify again", IsEnabled = job.Status is "Verified" or "Unverified" or "Stopped" or "Failed" or "Paused" or "Blocked" };
             var cleanup = new Button { Content = "Review source cleanup", IsVisible = job.CanCleanup && !_viewModel.IsBusy };
             close.Click += (_, _) => details.Close();
             json.Click += async (_, _) => await ExportReportAsync(details, job, false);

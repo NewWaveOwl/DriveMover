@@ -49,6 +49,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     public async Task<MigrationPlan> PlanAsync(MigrationRequest request, CancellationToken cancellationToken = default)
     {
         using var lease = connections.AcquireLease();
+        using var limits = TransferLimits.Begin(request);
         return await CreatePlanAsync(request, cancellationToken);
     }
 
@@ -254,7 +255,16 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
             var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
             afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken);
-            afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, true, cancellationToken);
+            try
+            {
+                afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken);
+            }
+            catch (RcloneException ex) when (ex.Failure == RcloneFailure.Missing)
+            {
+                Report(MigrationPhase.Unverified, 0);
+                return new(0, 0, plan.Request, BytesCopied: copied, VerificationIssues:
+                    [new(destination.ToString(), "The reviewed destination root is missing.")], ProviderVerified: true);
+            }
             await RequireAccountBindingAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
             await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
         }

@@ -103,6 +103,100 @@ public sealed class QueueAndSettingsTests : IDisposable
         Assert.Contains("RCLONE_ENCRYPT_V0:", await File.ReadAllTextAsync(Path.Combine(runtime.Root, "rclone.conf")));
     }
 
+    [Fact]
+    public async Task ReviewRetryAfterReadOnlyCheckCanFinishStoppedCopy()
+    {
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        var source = Directory.CreateDirectory(Path.Combine(_root, "source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(_root, "target")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(source, "file.txt"), "test");
+        var plan = await runtime.Router.PlanAsync(new(source, target, 1));
+        var id = Guid.NewGuid();
+        new JobStore(runtime.Root).Save(new(id, plan, JobState.Stopped,
+            new(MigrationPhase.Stopped, plan.TotalBytes, 0, 1, 0), Attempt: 1));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new WorkerHost(runtime).RunAsync(timeout.Token);
+        var worker = runtime.Worker;
+        async Task<JobSummary> WaitForCompletion()
+        {
+            while (true)
+            {
+                var job = await worker.GetSummaryAsync(id, timeout.Token);
+                if (job.State is not (JobState.Running or JobState.Queued)) return job;
+                await Task.Delay(30, timeout.Token);
+            }
+        }
+        try
+        {
+            await worker.VerifyAsync(id, timeout.Token);
+            var unverified = await WaitForCompletion();
+            Assert.Equal(JobState.Unverified, unverified.State);
+            Assert.True(unverified.VerifyOnly);
+            Assert.False(File.Exists(Path.Combine(target, "file.txt")));
+            await worker.ResumeAsync(id, timeout.Token);
+            var completed = await WaitForCompletion();
+            Assert.Equal(JobState.Verified, completed.State);
+            Assert.False(completed.VerifyOnly);
+            Assert.Equal("test", await File.ReadAllTextAsync(Path.Combine(target, "file.txt")));
+            await Assert.ThrowsAsync<IOException>(() => worker.ResumeAsync(id, timeout.Token));
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await host; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task ReviewFailedPreflightReportRetainsReviewedTotals()
+    {
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        var source = Directory.CreateDirectory(Path.Combine(_root, "source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(_root, "target")).FullName;
+        var path = Path.Combine(source, "file.txt");
+        await File.WriteAllTextAsync(path, "reviewed");
+        var plan = await runtime.Router.PlanAsync(new(source, target, 1));
+        await File.AppendAllTextAsync(path, " changed");
+        // A previously persisted failed job can still contain the old scanning counters.
+        var previousId = Guid.NewGuid();
+        new JobStore(runtime.Root).Save(new(previousId, plan, JobState.Failed,
+            new(MigrationPhase.Failed, 0, 0, 0, 0), Attempt: 1));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new WorkerHost(runtime).RunAsync(timeout.Token);
+        var worker = runtime.Worker;
+        try
+        {
+            var id = await worker.SubmitAsync(plan, timeout.Token);
+            JobSummary job;
+            do
+            {
+                await Task.Delay(30, timeout.Token);
+                job = await worker.GetSummaryAsync(id, timeout.Token);
+            } while (job.State is JobState.Queued or JobState.Running);
+            Assert.Equal(JobState.Failed, job.State);
+            Assert.Equal(plan.Files.Count, job.Progress.TotalFiles);
+            Assert.Equal(plan.TotalBytes, job.Progress.TotalBytes);
+            foreach (var reportId in new[] { id, previousId })
+            {
+                var report = Path.Combine(_root, $"{reportId}.json");
+                await MigrationReports.ExportAsync(worker, reportId, report, false, timeout.Token);
+                using var data = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(report));
+                Assert.Equal(plan.Files.Count, data.RootElement.GetProperty("ReviewedFiles").GetInt32());
+                Assert.Equal(plan.TotalBytes, data.RootElement.GetProperty("ReviewedBytes").GetInt64());
+                var csv = Path.Combine(_root, $"{reportId}.csv");
+                await MigrationReports.ExportAsync(worker, reportId, csv, true, timeout.Token);
+                var fields = (await File.ReadAllLinesAsync(csv, timeout.Token))[1].Split(',');
+                Assert.Equal($"\"{plan.Files.Count}\"", fields[3]);
+                Assert.Equal($"\"{plan.TotalBytes}\"", fields[4]);
+            }
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await host; } catch (OperationCanceledException) { }
+        }
+    }
+
     public void Dispose()
     {
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

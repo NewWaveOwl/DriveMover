@@ -321,6 +321,37 @@ public sealed class RcloneTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ReviewCloudPreflightUsesSavedApiLimit()
+    {
+        var runner = new FakeRunner();
+        await Engine(runner).PlanAsync(Request with { ApiRequestsPerSecond = 2 });
+        Assert.NotEmpty(runner.ListingRates);
+        Assert.All(runner.ListingRates, rate => Assert.Equal(2, rate));
+    }
+
+    [Fact]
+    public async Task ReviewEmptyCloudRootCannotVerifyWhenDestinationIsMissing()
+    {
+        var runner = new FakeRunner();
+        runner.Source.Clear();
+        runner.Destination.Clear();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        Assert.True(plan.CanStart);
+        var copied = await engine.ExecutePlanAsync(plan);
+        Assert.Empty(copied.VerificationIssues!);
+        var verified = await engine.VerifyPlanAsync(plan);
+        Assert.Empty(verified.VerificationIssues!);
+        runner.MissingTargetRoot = true;
+        var result = await engine.VerifyPlanAsync(plan);
+        var issue = Assert.Single(result.VerificationIssues!);
+        Assert.True(issue.IsBlocking);
+        Assert.Equal(plan.Request.DestinationPath, issue.Path);
+        Assert.Contains("destination root is missing", issue.Message);
+        Assert.Empty(runner.Published);
+    }
+
     private sealed record FakeEntry(string Path, long Size, bool IsDir, Dictionary<string, string>? Hashes, string? MimeType = null)
     {
         public DateTime ModTime => new(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -339,6 +370,8 @@ public sealed class RcloneTests : IDisposable
         public Queue<RcloneFailure> Failures { get; init; } = new();
         public string AccountBinding { get; set; } = "reviewed-synthetic-account";
         public string SourceBinding { get; set; } = "reviewed-synthetic-source";
+        public List<int> ListingRates { get; } = [];
+        public bool MissingTargetRoot { get; set; }
         public bool BlockPublication { get; set; }
         public TaskCompletionSource PublicationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -353,6 +386,9 @@ public sealed class RcloneTests : IDisposable
                     output = """{"yandex":{"type":"yandex"},"google":{"type":"drive","scope":"drive"}}""";
                     break;
                 case "lsjson":
+                    ListingRates.Add(TransferLimits.ApiRate);
+                    if (MissingTargetRoot && args[1] == "google:target")
+                        return Task.FromResult(new RcloneResponse(3, "", RcloneFailure.Missing));
                     output = JsonSerializer.Serialize(args[1].StartsWith("yandex:") ? Source : Destination);
                     break;
                 case "about":

@@ -13,11 +13,12 @@ public static class MigrationReports
     public static async Task ExportAsync(WorkerClient worker, Guid id, string path, bool csv, CancellationToken token = default)
     {
         var job = await worker.GetSummaryAsync(id, token);
+        var plan = await worker.GetPlanAsync(id, token);
         var result = await worker.GetResultAsync(id, includeReceipts: false, token);
         var report = new
         {
             job.Id, job.State, job.Attempt, job.CreatedAt, job.UpdatedAt, job.Request.Engine,
-            ReviewedFiles = job.Progress.TotalFiles, ReviewedBytes = job.Progress.TotalBytes,
+            ReviewedFiles = plan.Files.Count, ReviewedBytes = plan.TotalBytes,
             VerifiedFiles = result?.FilesVerified ?? job.Progress.VerifiedFiles,
             VerifiedBytes = result?.BytesVerified ?? job.Telemetry?.VerifiedBytes ?? 0,
             SentBytes = job.Telemetry?.SentBytes ?? job.Progress.ActualBytesCopied ?? 0,
