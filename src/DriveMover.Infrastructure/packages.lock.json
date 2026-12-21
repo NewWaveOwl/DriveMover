@@ -23,6 +23,12 @@
           "SQLitePCLRaw.config.e_sqlite3": "3.0.5"
         }
       },
+      "System.Security.Cryptography.ProtectedData": {
+        "type": "Direct",
+        "requested": "[11.0.1, )",
+        "resolved": "11.0.1",
+        "contentHash": "+gV7Rrx2fQXRfCxeXqMTOaaWOpvRy6E/6iy2tnNiY3bjoptXHEZMP+PP/+xVdBi8uERH31u4nJk0lhKOh75yyA=="
+      },
       "Microsoft.Data.Sqlite.Core": {
         "type": "Transitive",
         "resolved": "11.0.1",
@@ -57,11 +63,6 @@
           "SQLitePCLRaw.core": "3.0.5"
         }
       },
-      "System.Security.Cryptography.ProtectedData": {
-        "type": "Transitive",
-        "resolved": "9.0.13",
-        "contentHash": "t8S9IDpjJKsLpLkeBdW8cWtcPyYqrGu93Dej1RO6WwuL/lkFSqWlan3rMJfortqz1mRIh+sys2AFsSA6jWJ3Jg=="
-      },
       "drivemover.application": {
         "type": "Project",
         "dependencies": {
@@ -83,7 +84,7 @@
         "dependencies": {
           "DriveMover.Application": "[1.0.0, )",
           "DriveMover.Domain": "[1.0.0, )",
-          "System.Security.Cryptography.ProtectedData": "[9.0.13, )"
+          "System.Security.Cryptography.ProtectedData": "[11.0.1, )"
         }
       }
     },
