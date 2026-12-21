@@ -13,6 +13,8 @@ public interface ITransferEngine
     Task<MigrationPlan> PlanAsync(MigrationRequest request, CancellationToken cancellationToken = default);
     Task<MigrationResult> ExecutePlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
         CancellationToken cancellationToken = default);
+    Task<MigrationResult> VerifyPlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default);
 }
 
 public interface IStorageDiscovery
@@ -60,6 +62,10 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
         CancellationToken cancellationToken = default) =>
         Select(plan.Request).ExecutePlanAsync(plan, progress, cancellationToken);
 
+    public Task<MigrationResult> VerifyPlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        Select(plan.Request).VerifyPlanAsync(plan, progress, cancellationToken);
+
     public static int ValidateResources(MigrationRequest request)
     {
         if (request.BufferMiB is < 1 or > 256)
@@ -68,6 +74,8 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
             throw new ArgumentOutOfRangeException(nameof(request), "Parallel transfers must be between 1 and 16.");
         if (request.MemoryBudgetMiB < request.BufferMiB || request.MemoryBudgetMiB > 4096)
             throw new ArgumentOutOfRangeException(nameof(request), "Memory budget must cover at least one buffer and be at most 4096 MiB.");
+        if (request.BandwidthLimitMiB is < 0 or > 10240 || request.ApiRequestsPerSecond is < 0 or > 100)
+            throw new ArgumentOutOfRangeException(nameof(request), "Bandwidth cap must be 0–10240 MiB/s and API cap 0–100 requests/s. Zero disables the cap.");
         return Math.Min(request.ParallelTransfers, request.MemoryBudgetMiB / request.BufferMiB);
     }
 }

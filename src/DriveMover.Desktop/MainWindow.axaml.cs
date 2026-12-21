@@ -4,6 +4,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using DriveMover.Domain;
+using DriveMover.Infrastructure;
 
 namespace DriveMover.Desktop;
 
@@ -183,6 +184,43 @@ public partial class MainWindow : Window
             else await _viewModel.ExecuteJobActionAsync(job);
         }
     }
+    private async void CurrentStopClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.CurrentJob is { } job) await ConfirmStopAsync(job);
+    }
+    private async void JobStopClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: JobViewModel job }) await ConfirmStopAsync(job);
+    }
+    private async void JobDetailsClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: JobViewModel job }) await ShowJobDetailsAsync(job);
+    }
+    private async Task ConfirmStopAsync(JobViewModel job)
+    {
+        if (_viewModel.Preview || !job.CanStop) return;
+        var dialog = new Window { Title = "Stop migration", Width = 510, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var cancel = new Button { Content = "Keep running" };
+        var stop = new Button { Content = "Stop migration" };
+        cancel.Click += (_, _) => dialog.Close(false);
+        stop.Click += (_, _) => dialog.Close(true);
+        dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children =
+        {
+            new TextBlock { Text = $"Stop {job.MigrationName}? Completed destination files and source files are retained. You can retry later.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+            new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 10, Children = { cancel, stop } }
+        } };
+        if (await dialog.ShowDialog<bool>(this)) await _viewModel.StopJobAsync(job);
+    }
+    private void SaveSettingsClick(object? sender, RoutedEventArgs e) => _viewModel.SaveSettings();
+    private async void DiagnosticsClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview) return;
+        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions { Title = "Export sanitized diagnostics", SuggestedFileName = "DriveMover-diagnostics.json" });
+        if (file?.TryGetLocalPath() is not { } path) return;
+        try { await MigrationReports.DiagnosticsAsync(_viewModel.Runtime.Worker, path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { await ShowInformationAsync("Export failed", ex.Message); }
+    }
     private async void BrowseDriveClick(object? sender, RoutedEventArgs e)
     {
         if (!_viewModel.Preview && sender is Button { Tag: string path }) await _viewModel.BrowseAsync(path);
@@ -190,31 +228,45 @@ public partial class MainWindow : Window
     private async Task ShowJobDetailsAsync(JobViewModel job)
     {
         await _viewModel.LoadJobDetailsAsync(job);
-        if (!job.CanCleanup || _viewModel.Preview || _viewModel.IsBusy)
+        if (!_viewModel.Preview)
         {
-            await ShowInformationAsync("Migration details", MainViewModel.DescribeJob(job));
+            var details = new Window { Title = "Migration details", Width = 660, SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            var close = new Button { Content = "Close" };
+            var json = new Button { Content = "Export JSON" };
+            var csv = new Button { Content = "Export CSV" };
+            var verify = new Button { Content = "Verify again", IsEnabled = job.Status is "Verified" or "Unverified" or "Stopped" or "Failed" };
+            var cleanup = new Button { Content = "Review source cleanup", IsVisible = job.CanCleanup && !_viewModel.IsBusy };
+            close.Click += (_, _) => details.Close();
+            json.Click += async (_, _) => await ExportReportAsync(details, job, false);
+            csv.Click += async (_, _) => await ExportReportAsync(details, job, true);
+            verify.Click += async (_, _) =>
+            {
+                try { await _viewModel.Runtime.Worker.VerifyAsync(job.Id); details.Close(); }
+                catch (IOException ex) { await ShowInformationAsync("Verification could not be queued", ex.Message); }
+            };
+            cleanup.Click += async (_, _) => { details.Close(); await ReviewCleanupAsync(job); };
+            details.Content = new StackPanel { Margin = new Thickness(24), Spacing = 14, Children =
+            {
+                new TextBlock { Text = MainViewModel.DescribeJob(job), TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                new TextBlock { Text = job.Metrics + "\n" + job.RetryTime, TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                new WrapPanel { Children = { json, csv, verify, cleanup, close } }
+            } };
+            await details.ShowDialog(this);
             return;
         }
-        var dialog = new Window
+        await ShowInformationAsync("Migration details", MainViewModel.DescribeJob(job));
+    }
+
+    private async Task ExportReportAsync(Window owner, JobViewModel job, bool csv)
+    {
+        var file = await owner.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
-            Title = "Verified migration", Width = 660, SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, CanResize = false
-        };
-        var panel = new StackPanel { Spacing = 16, Margin = new Thickness(24) };
-        panel.Children.Add(new TextBlock { Text = MainViewModel.DescribeJob(job), TextWrapping = Avalonia.Media.TextWrapping.Wrap });
-        panel.Children.Add(new TextBlock { Text = "Move intent was selected. You may review a separate source cleanup now.", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
-        var actions = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 10, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
-        var close = new Button { Content = "Keep originals" };
-        var review = new Button { Content = "Review source cleanup" };
-        review.Classes.Add("outline");
-        close.Classes.Add("primary");
-        close.Click += (_, _) => dialog.Close(false);
-        review.Click += (_, _) => dialog.Close(true);
-        actions.Children.Add(close);
-        actions.Children.Add(review);
-        panel.Children.Add(actions);
-        dialog.Content = panel;
-        if (await dialog.ShowDialog<bool>(this)) await ReviewCleanupAsync(job);
+            Title = "Export migration report", SuggestedFileName = $"DriveMover-{job.Id}.{(csv ? "csv" : "json")}"
+        });
+        if (file?.TryGetLocalPath() is not { } path) return;
+        try { await MigrationReports.ExportAsync(_viewModel.Runtime.Worker, job.Id, path, csv); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { await ShowInformationAsync("Export failed", ex.Message); }
     }
 
     private async Task ReviewCleanupAsync(JobViewModel job)

@@ -149,6 +149,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     public async Task<MigrationResult> ExecutePlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        using var limits = TransferLimits.Begin(plan.Request);
+        progress?.Report(new(MigrationPhase.Scanning, plan.TotalBytes, 0, plan.Files.Count, 0));
         using var lease = connections.AcquireLease();
         if (!plan.CanStart) throw new IOException("Resolve migration plan conflicts before starting.");
         if (string.IsNullOrWhiteSpace(plan.SourceAccountBinding) || string.IsNullOrWhiteSpace(plan.DestinationAccountBinding))
@@ -169,8 +171,11 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var pending = fresh.Files.Where(file => file.Disposition == FileDisposition.Copy).ToArray();
         var alreadyVerified = fresh.Files.Where(file => file.Disposition == FileDisposition.Identical).Sum(file => file.Length);
         long copied = 0;
+        var retries = 0;
+        DateTimeOffset? retryAt = null;
         void Report(MigrationPhase phase, long bytes, int verified = 0) =>
-            progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied));
+            progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
+                VerifiedBytes: alreadyVerified, SentBytes: TransferLimits.Sent, RetryAt: retryAt, RetryCount: retries, ThrottleWaits: TransferLimits.Waits));
         Report(MigrationPhase.Copying, alreadyVerified, fresh.IdenticalFiles);
         // Directories are created without replacing objects, before provider-native create-only publication.
         await publisher.EnsureDirectoryAsync(targetConnection, destination, plan.DestinationAccountBinding, cancellationToken);
@@ -179,6 +184,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
 
         var chunk = fresh.Request.BufferMiB >= 8 ? 8 : fresh.Request.BufferMiB >= 4 ? 4 : fresh.Request.BufferMiB >= 2 ? 2 : 1;
         var progressLock = new object();
+        try
+        {
         await Parallel.ForEachAsync(pending, new ParallelOptions
         {
             MaxDegreeOfParallelism = fresh.EffectiveParallelTransfers, CancellationToken = cancellationToken
@@ -192,31 +199,69 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                     var latest = Math.Clamp(bytes, fileBytes, file.Length);
                     copied += latest - fileBytes;
                     fileBytes = latest;
+                    retryAt = null;
                     Report(MigrationPhase.Copying, Math.Min(plan.TotalBytes, alreadyVerified + copied), fresh.IdenticalFiles);
                 }
             }
             await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
             {
-                lock (progressLock) Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
+                lock (progressLock)
+                {
+                    retries++;
+                    retryAt = TransferLimits.RetryAt;
+                    Report(MigrationPhase.Retrying, alreadyVerified + copied, fresh.IdenticalFiles);
+                }
             }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding);
             OnProgress(file.Length);
         });
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+        {
+            var stages = TransferLimits.PossibleRecoveryObjects;
+            var message = stages.Length == 0 ? "Cloud upload interrupted. Confirm the destination on retry."
+                : "Cloud staging objects may remain: " + string.Join(", ", stages);
+            throw new OperationCanceledException(message, ex, cancellationToken);
+        }
 
-        Report(MigrationPhase.Verifying, plan.TotalBytes);
+        return await VerifyRemoteAsync(fresh, progress, copied, cancellationToken, TransferLimits.Sent, retries);
+    }
+
+    public async Task<MigrationResult> VerifyPlanAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var lease = connections.AcquireLease();
+        using var limits = TransferLimits.Begin(plan.Request);
+        if (string.IsNullOrWhiteSpace(plan.SourceAccountBinding) || string.IsNullOrWhiteSpace(plan.DestinationAccountBinding) ||
+            plan.ConnectionRevision != connections.Revision())
+            throw new IOException("Cloud connections changed since review. Review a new migration plan.");
+        return await VerifyRemoteAsync(plan, progress, 0, cancellationToken);
+    }
+
+    private async Task<MigrationResult> VerifyRemoteAsync(MigrationPlan plan, IProgress<MigrationProgress>? progress,
+        long copied, CancellationToken cancellationToken, long sent = 0, int retries = 0)
+    {
+        var source = RemoteLocation.Parse(plan.Request.SourcePath);
+        var destination = RemoteLocation.Parse(plan.Request.DestinationPath);
+        var sourceConnection = await connections.RequireAsync(source.Name, cancellationToken);
+        var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
+        void Report(MigrationPhase phase, long bytes, int verified = 0) =>
+            progress?.Report(new(phase, plan.TotalBytes, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
+                VerifiedBytes: bytes, SentBytes: sent, RetryCount: retries, ThrottleWaits: TransferLimits.Waits));
+        Report(MigrationPhase.Verifying, 0);
         Dictionary<string, Entry> afterSource, afterDestination;
         try
         {
-            var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding, cancellationToken);
-            var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
+            var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
+            var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
             afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken);
-            afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken);
-            await RequireAccountBindingAsync(sourceConnection, plan.SourceAccountBinding, cancellationToken);
-            await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding, cancellationToken);
+            afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, true, cancellationToken);
+            await RequireAccountBindingAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
+            await RequireAccountBindingAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
         }
         catch (DuplicateRemotePathException ex)
         {
-            Report(MigrationPhase.Unverified, plan.TotalBytes);
-            return new(0, 0, fresh.Request, BytesCopied: copied, VerificationIssues:
+            Report(MigrationPhase.Unverified, 0);
+            return new(0, 0, plan.Request, BytesCopied: copied, VerificationIssues:
                 [new(ex.RemotePath, "Duplicate provider paths prevent verification. Both objects were preserved.")], ProviderVerified: true);
         }
         var issues = new List<PlanIssue>();
@@ -224,6 +269,14 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         long verifiedBytes = 0;
         foreach (var file in plan.Files)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!RemoteLocation.ValidRelative(file.RelativePath) ||
+                source.Child(file.RelativePath).ToString() != file.SourcePath ||
+                destination.Child(file.RelativePath).ToString() != file.DestinationPath)
+            {
+                issues.Add(new(file.RelativePath, "File is outside the reviewed cloud scope."));
+                continue;
+            }
             afterSource.TryGetValue(file.RelativePath, out var original);
             afterDestination.TryGetValue(file.RelativePath, out var target);
             if (original is null || original.IsDir || original.Size != file.Length || original.ModTime.ToUniversalTime() != file.ModifiedUtc ||
@@ -234,14 +287,20 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                 issues.Add(new(file.RelativePath, "No matching common provider hash. File is unverified."));
             else { verified++; verifiedBytes += file.Length; }
         }
-        foreach (var folder in fresh.DestinationDirectories)
+        foreach (var folder in plan.DestinationDirectories)
         {
+            var parsed = RemoteLocation.Parse(folder);
+            if (parsed.Name != destination.Name || (destination.Folder.Length > 0 && !parsed.Folder.StartsWith(destination.Folder + "/", StringComparison.Ordinal)))
+            {
+                issues.Add(new(folder, "Destination folder is outside the reviewed scope."));
+                continue;
+            }
             var relative = RemoteLocation.Parse(folder).Folder[(destination.Folder.Length == 0 ? 0 : destination.Folder.Length + 1)..];
             if (!afterDestination.TryGetValue(relative, out var target) || !target.IsDir)
                 issues.Add(new(relative, "Destination folder was not verified."));
         }
-        Report(issues.Count == 0 ? MigrationPhase.Completed : MigrationPhase.Unverified, plan.TotalBytes, verified);
-        return new(verified, verifiedBytes, fresh.Request, BytesCopied: copied, VerificationIssues: issues, ProviderVerified: true);
+        Report(issues.Count == 0 ? MigrationPhase.Completed : MigrationPhase.Unverified, verifiedBytes, verified);
+        return new(verified, verifiedBytes, plan.Request, BytesCopied: copied, VerificationIssues: issues, ProviderVerified: true);
     }
 
     private async Task RequireAccountBindingAsync(CloudConnection destination, string expectedBinding, CancellationToken token)

@@ -1,7 +1,7 @@
 namespace DriveMover.Domain;
 
 public enum EnginePreference { Automatic, Native, Rclone }
-public enum MigrationPhase { Scanning, Copying, Verifying, Completed, Paused, Failed, Retrying, Unverified, Blocked }
+public enum MigrationPhase { Scanning, Copying, Verifying, Completed, Paused, Failed, Retrying, Unverified, Blocked, Queued, Pausing, Stopping, Stopped }
 public enum MigrationAction { Copy, MoveAfterVerification }
 public enum ConflictPolicy { VerifyOrFail, KeepBoth, ReplaceApproved }
 public enum FileDisposition { Copy, Identical, Rename, Replace, Conflict }
@@ -29,7 +29,9 @@ public sealed record MigrationRequest(
     MigrationFilter? Filter = null,
     int ParallelTransfers = 1,
     int MemoryBudgetMiB = 256,
-    IReadOnlyList<string>? SelectedRelativePaths = null);
+    IReadOnlyList<string>? SelectedRelativePaths = null,
+    int BandwidthLimitMiB = 0,
+    int ApiRequestsPerSecond = 0);
 
 public sealed record PlannedFile(
     string RelativePath,
@@ -69,7 +71,12 @@ public sealed record MigrationProgress(
     int TotalFiles,
     int VerifiedFiles,
     string? CurrentFile = null,
-    long? ActualBytesCopied = null)
+    long? ActualBytesCopied = null,
+    long? VerifiedBytes = null,
+    long? SentBytes = null,
+    DateTimeOffset? RetryAt = null,
+    int RetryCount = 0,
+    long ThrottleWaits = 0)
 {
     public double Percent => TotalBytes == 0
         ? (Phase == MigrationPhase.Completed ? 100 : 0)

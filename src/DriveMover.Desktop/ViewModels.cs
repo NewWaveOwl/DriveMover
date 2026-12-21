@@ -56,7 +56,7 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public IReadOnlyList<PlanIssue> VerificationIssues { get; set; } = [];
     public string? ReviewedPlanSummary { get; set; }
     public bool CleanupComplete { get; set; }
-    public bool CanCleanup => !CleanupComplete && Request.Action == MigrationAction.MoveAfterVerification &&
+    public bool CanCleanup => Status == "Verified" && !CleanupComplete && Request.Action == MigrationAction.MoveAfterVerification &&
         Result is { FilesVerified: > 0, ReceiptCount: > 0 };
 
     public MigrationProgress Progress { get; private set; } = new(MigrationPhase.Scanning, 0, 0, 0, 0);
@@ -67,10 +67,18 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string Amount => $"{FormatBytes(Progress.TransferredBytes)} / {FormatBytes(Progress.TotalBytes)}";
     public string Percent => $"{Progress.Percent:F1}%";
     public string Speed => BytesPerSecond > 0 ? $"{BytesPerSecond / 1048576:F1} MiB/s" : "—";
-    public string Action => Status is "Running" or "Scanning" or "Verifying" or "Retrying" ? "Pause" : Status is "Paused" or "Blocked" ? "Resume" : "Details";
+    public bool CanPause => Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Queued";
+    public bool CanResume => Status is "Paused" or "Blocked" or "Stopped" or "Failed" or "Unverified";
+    public bool CanStop => CanPause || Status is "Pausing" or "Paused" or "Blocked";
+    public bool CanAct => Status is not ("Pausing" or "Stopping");
+    public string Action => Status is "Pausing" or "Stopping" ? Status + "…" :
+        CanPause ? "Pause" : CanResume ? (Status == "Stopped" || Status == "Failed" || Status == "Unverified" ? "Retry" : "Resume") : "Details";
+    public JobTelemetry? Telemetry { get; set; }
+    public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits";
+    public string RetryTime => Telemetry?.RetryAt is { } time ? $"Retry at {time.ToLocalTime():T}" : "";
     public string FileCount => $"{Progress.VerifiedFiles:N0} / {Progress.TotalFiles:N0} files";
-    public string Estimate => BytesPerSecond <= 0 || Progress.TotalBytes <= Progress.TransferredBytes ? "—"
-        : TimeSpan.FromSeconds((Progress.TotalBytes - Progress.TransferredBytes) / BytesPerSecond).ToString(@"d\.hh\:mm", CultureInfo.InvariantCulture) + " estimated";
+    public string Estimate => Telemetry?.EtaSeconds is > 0 and < 315360000
+        ? TimeSpan.FromSeconds(Telemetry.EtaSeconds.Value).ToString(@"d\.hh\:mm\:ss", CultureInfo.InvariantCulture) + " estimated" : "—";
 
     public void Update(MigrationProgress value, double rate)
     {
@@ -127,6 +135,18 @@ public sealed class MainViewModel : Bindable
     {
         _runtime = Program.IsPreview ? null : new AppRuntime();
         _router = _runtime?.Router ?? new MigrationRouter([_native]);
+        if (_runtime is not null)
+        {
+            try
+            {
+                var saved = _runtime.Settings.Load();
+                DefaultBufferMiB = saved.BufferMiB; DefaultParallelTransfers = saved.ParallelTransfers;
+                DefaultMemoryBudgetMiB = saved.MemoryBudgetMiB; DefaultEngine = saved.Engine;
+                DefaultZeroCopies = saved.ZeroLocalFileCopies; DefaultBandwidth = saved.BandwidthLimitMiB;
+                DefaultApiRate = saved.ApiRequestsPerSecond; _easyMode = saved.EasyMode;
+            }
+            catch (IOException ex) { Notice = ex.Message; }
+        }
         SourceExplorer.PropertyChanged += (_, _) => Notify(nameof(CanReviewSelection));
         DestinationExplorer.PropertyChanged += (_, _) => Notify(nameof(CanReviewSelection));
         foreach (var name in new[] { "Dashboard", "Connections", "New migration", "File explorer", "Active transfers", "History", "Settings" })
@@ -160,7 +180,7 @@ public sealed class MainViewModel : Bindable
     public bool ShowConnections => Page == "Connections";
     public bool ShowExplorer => Page == "File explorer";
     public bool ShowSettings => Page == "Settings";
-    public bool CanStart => !IsBusy;
+    public bool CanStart => !_cleanupBusy;
     public bool IsBusy => _busy || _cleanupBusy;
     public string Notice { get => _notice; private set { _notice = value; Notify(); } }
     public string FooterState => Preview ? "Design preview · Sample data" : "Local transfer session";
@@ -169,14 +189,45 @@ public sealed class MainViewModel : Bindable
     public int DefaultMemoryBudgetMiB { get; set; } = 256;
     public bool DefaultZeroCopies { get; set; }
     public EnginePreference DefaultEngine { get; set; } = EnginePreference.Automatic;
+    public int DefaultBandwidth { get; set; }
+    public int DefaultApiRate { get; set; }
+    private bool _easyMode;
+    public bool EasyMode { get => _easyMode; set { _easyMode = value; Notify(string.Empty); } }
+    public bool ShowProDashboard => ShowDashboard && !EasyMode;
+    public bool ShowEasyDashboard => ShowDashboard && EasyMode;
+    public string StateLocation => _runtime?.Root ?? "Local application state";
+    public int[] BandwidthChoices { get; } = [0, 1, 2, 5, 10, 20, 50, 100, 250, 500];
+    public int[] ApiRateChoices { get; } = [0, 1, 2, 5, 10, 20, 50, 100];
+    public void SaveSettings()
+    {
+        if (Preview) return;
+        try
+        {
+            Runtime.Settings.Save(new(DefaultEngine, DefaultBufferMiB, DefaultParallelTransfers, DefaultMemoryBudgetMiB,
+                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode));
+            Notice = "Transfer preferences saved.";
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { Notice = ex.Message; }
+    }
+    public string[] QueueFilters { get; } = ["All", "Running", "Queued", "Paused", "Blocked", "Stopped", "Failed", "Verified", "Unverified"];
+    private string _queueFilter = "All";
+    public string QueueFilter { get => _queueFilter; set { _queueFilter = value; Notify(string.Empty); } }
+    public bool ShowActivity => Page == "Active transfers";
+    public ObservableCollection<ActivityBar> ActivityBars { get; } = [];
+    public string ActivityCaption { get; private set; } = "No transfer samples yet.";
+    public string CurrentMetrics => _current?.Metrics ?? "Awaiting a migration";
+    public string CurrentRetryTime => _current?.RetryTime ?? "";
+    public bool CurrentCanStop => _current?.CanStop == true;
+    public bool CurrentCanAct => _current?.CanAct != false;
     public int[] BufferChoices { get; } = [16, 32, 64, 128, 256];
     public int[] ParallelChoices { get; } = [1, 2, 4, 8, 16];
     public int[] BudgetChoices { get; } = [64, 128, 256, 512, 1024, 2048, 4096];
     public EnginePreference[] EngineChoices { get; } = Enum.GetValues<EnginePreference>();
 
-    public IReadOnlyList<JobViewModel> DisplayJobs => Page == "Active transfers"
-        ? Jobs.Where(j => j.Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Paused" or "Blocked" or "Queued").ToArray()
-        : Page == "History" ? Jobs.Where(j => j.Status is "Verified" or "Failed" or "Unverified").ToArray() : Jobs.ToArray();
+    public IReadOnlyList<JobViewModel> DisplayJobs => Jobs.Where(j =>
+        (Page != "History" || j.Status is "Verified" or "Failed" or "Unverified" or "Stopped") &&
+        (Page != "Active transfers" || QueueFilter == "All" || QueueFilter == j.Status ||
+            QueueFilter == "Running" && j.Status is "Scanning" or "Verifying" or "Retrying" or "Pausing" or "Stopping")).ToArray();
     public bool HasJobs => DisplayJobs.Count > 0;
     public bool HasOlderJobs => Page is "History" or "Active transfers" && _historyCursor.HasValue;
     public string QueueHeading => Page == "History" ? "Migration history" : "Recent migrations";
@@ -268,7 +319,8 @@ public sealed class MainViewModel : Bindable
         new(fromExplorer ? SourceExplorer.CurrentPath ?? "" : "", fromExplorer ? DestinationExplorer.CurrentPath ?? "" : "",
             DefaultBufferMiB, DefaultZeroCopies, DefaultEngine, ParallelTransfers: DefaultParallelTransfers,
             MemoryBudgetMiB: DefaultMemoryBudgetMiB,
-            SelectedRelativePaths: fromExplorer ? SourceExplorer.SelectedRelativePaths : null);
+            SelectedRelativePaths: fromExplorer ? SourceExplorer.SelectedRelativePaths : null,
+            BandwidthLimitMiB: DefaultBandwidth, ApiRequestsPerSecond: DefaultApiRate);
 
     public async Task StartAsync(MigrationPlan plan)
     {
@@ -298,12 +350,19 @@ public sealed class MainViewModel : Bindable
         try
         {
             if (job.Action == "Pause") await Runtime.Worker.PauseAsync(job.Id);
-            else if (job.Action == "Resume") await Runtime.Worker.ResumeAsync(job.Id);
+            else if (job.CanResume) await Runtime.Worker.ResumeAsync(job.Id);
             else Notice = job.Error ?? $"{job.MigrationName} — {job.Status}";
             await RefreshJobsAsync();
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException) { Notice = ex.Message; }
         Notify(string.Empty);
+    }
+
+    public async Task StopJobAsync(JobViewModel job)
+    {
+        if (Preview || !job.CanStop) return;
+        try { await Runtime.Worker.CancelAsync(job.Id, confirmed: true); await RefreshJobsAsync(); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException) { Notice = ex.Message; }
     }
 
     public Task ExecuteCurrentActionAsync() => ExecuteJobActionAsync(_current);
@@ -353,10 +412,9 @@ public sealed class MainViewModel : Bindable
             job = new(snapshot.Request, NameFor(snapshot.Request.SourcePath), NameFor(snapshot.Request.DestinationPath)) { Id = snapshot.Id };
             if (append) Jobs.Add(job); else Jobs.Insert(0, job);
         }
-        var rate = Math.Max(0, (snapshot.Progress.ActualBytesCopied ?? snapshot.Progress.TransferredBytes) -
-            (job.Progress.ActualBytesCopied ?? job.Progress.TransferredBytes));
         job.Result = snapshot.Result;
-        job.Update(snapshot.Progress, rate);
+        job.Telemetry = snapshot.Telemetry;
+        job.Update(snapshot.Progress, snapshot.Telemetry?.BytesPerSecond ?? 0);
         if (snapshot.State != JobState.Running) job.SetStatus(snapshot.State.ToString(), snapshot.Error);
     }
 
@@ -371,9 +429,22 @@ public sealed class MainViewModel : Bindable
             if (!_olderLoaded) _historyCursor = page.NextCursor;
             foreach (var id in new[] { page.ActiveJobId, _lastActiveId }.Distinct())
                 if (id.HasValue && page.Jobs.All(job => job.Id != id.Value)) ApplySummary(await Runtime.Worker.GetSummaryAsync(id.Value));
+            if (page.ActiveJobId != _lastActiveId && page.ActiveJobId.HasValue)
+                _current = Jobs.FirstOrDefault(job => job.Id == page.ActiveJobId);
             _lastActiveId = page.ActiveJobId;
             _busy = page.ActiveJobId.HasValue;
             _current ??= Jobs.FirstOrDefault();
+            if (page.RecoveryWarning is { } warning) Notice = warning;
+            if (ShowActivity && _current is { } selected)
+            {
+                var samples = (await Runtime.Worker.GetTelemetryAsync(selected.Id)).TakeLast(45).ToArray();
+                var peak = samples.Select(sample => sample.BytesPerSecond).DefaultIfEmpty(0).Max();
+                ActivityBars.Clear();
+                foreach (var sample in samples)
+                    ActivityBars.Add(new(peak > 0 ? Math.Max(1, 76 * sample.BytesPerSecond / peak) : 1,
+                        $"{sample.At.ToLocalTime():T} · {sample.BytesPerSecond / 1048576:F2} MiB/s"));
+                ActivityCaption = $"{selected.MigrationName} · {samples.Length} samples · peak {peak / 1048576:F2} MiB/s";
+            }
             Notify(string.Empty);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)

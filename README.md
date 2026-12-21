@@ -8,7 +8,7 @@ DriveMover is an open-source, local-first cloud and filesystem migration tool wi
 - Local and mounted drive discovery, manual folder connections, and a dual-pane explorer with breadcrumbs, selection, search and size estimates.
 - Dry-run plans with selected folders, include/exclude filters, file-size and extension filters, conflict counts, capacity estimates and route validation.
 - Native file and folder copying with bounded parallel payload buffers and an overall configurable memory budget.
-- Shared background-worker progress, pause/resume and SQLite-backed migration history from Desktop and CLI.
+- Shared durable background-worker queue, pause/resume/stop controls, transfer telemetry, reports and SQLite-backed migration history from Desktop and CLI.
 - Pinned Rclone direct-cloud transfers between Google Drive and Yandex Disk with browser authorization, quota and provider-hash verification.
 - SHA-256 verification before and after publication, default source preservation, and explicit Keep Both or reviewed replacement policies.
 - Separate source cleanup for verified move-intent jobs. Cleanup requires independent destination availability confirmation, including cloud sync when applicable, and typing `DELETE`.
@@ -50,6 +50,8 @@ The configured memory budget limits reusable payload buffers. Hashing, metadata,
 ## Direct cloud
 
 Install Rclone and authorize Google Drive or Yandex Disk from the Connections screen or CLI. Use named paths such as `rclone://yd/` and `rclone://gd/YANDEX` in a reviewed migration. See the [direct cloud and worker guide](docs/direct-cloud.md) for the authorization workflow, CLI commands, zero-copy scope and current limitations.
+
+See [worker queue, settings and automation](docs/worker-queue.md) for transfer controls, JSON CLI usage, reports, throttling and the opt-in sandbox test workflow.
 
 ## Project links
 

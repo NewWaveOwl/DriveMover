@@ -16,7 +16,8 @@ public sealed class AppRuntime
         var config = Path.Combine(Root, "rclone.conf");
         Provisioner = new(Root);
         OwnedProcesses = new(Path.Combine(Root, "worker-processes"), Provisioner.ExecutablePath);
-        var runner = new RcloneProcess(Provisioner, config, workerProcess ? OwnedProcesses : null);
+        var runner = new RcloneProcess(Provisioner, config, workerProcess ? OwnedProcesses : null,
+            OperatingSystem.IsWindows() ? new RcloneCredentialStore(Root) : null);
         Connections = new(runner, config);
         Router = new([new NativeTransferEngine(), new RcloneTransferEngine(runner, Connections, new CloudPublisher(runner, Connections))]);
     }
@@ -27,6 +28,7 @@ public sealed class AppRuntime
     public MigrationRouter Router { get; }
     public OwnedProcesses OwnedProcesses { get; }
     public WorkerClient Worker => new(Root);
+    public SettingsStore Settings => new(Root);
 
     private static void CreatePrivateDirectory(string path)
     {

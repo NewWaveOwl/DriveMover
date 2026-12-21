@@ -43,7 +43,8 @@ public interface IRcloneRunner
     Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token);
 }
 
-public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPath, OwnedProcesses? owned = null) : IRcloneRunner
+public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPath, OwnedProcesses? owned = null,
+    RcloneCredentialStore? credentials = null) : IRcloneRunner
 {
     private const string SnapshotRemote = "drivemoverreadonly";
     private static readonly string[] CatFlags = ["--buffer-size", "0", "--multi-thread-streams", "0",
@@ -61,7 +62,8 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
 
     public RcloneProcess WithConfig(string path) => _snapshot is null ? new(provisioner, path, owned) :
         throw new IOException("A bound reader cannot switch to a mutable configuration.");
-    private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args)
+    internal bool UsesManagedCredentials => credentials is not null;
+    private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> args, string? password = null)
     {
         var start = new ProcessStartInfo(provisioner.Resolve())
         {
@@ -72,6 +74,7 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
         };
         foreach (var key in start.Environment.Keys.Where(key => key.StartsWith("RCLONE_", StringComparison.OrdinalIgnoreCase)).ToArray())
             if (_snapshot is not null || !key.Equals("RCLONE_CONFIG_PASS", StringComparison.OrdinalIgnoreCase)) start.Environment.Remove(key);
+        if (password is not null) start.Environment["RCLONE_CONFIG_PASS"] = password;
         start.ArgumentList.Add("--config");
         // The pinned Rclone treats an empty config path as memory-only. No live config file,
         // inherited remote options or refresh token can change the bound account or root.
@@ -101,6 +104,13 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
             start.ArgumentList.Add(args[0]);
             start.ArgumentList.Add(new RemoteLocation(SnapshotRemote, folder).Argument);
             foreach (var flag in flags) start.ArgumentList.Add(flag);
+        }
+        if (DriveMover.Application.TransferLimits.ApiRate > 0)
+        {
+            start.ArgumentList.Add("--tpslimit");
+            start.ArgumentList.Add(DriveMover.Application.TransferLimits.ApiRate.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            start.ArgumentList.Add("--tpslimit-burst");
+            start.ArgumentList.Add("1");
         }
         return start;
     }
@@ -157,7 +167,19 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
     public async Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
         string? input = null, Action<long>? transferred = null)
     {
-        var start = CreateStartInfo(args);
+        var password = credentials is null || !OperatingSystem.IsWindows() ? null : await credentials.EnsureAsync(this, configPath, token);
+        return await RunCoreAsync(args, token, input, transferred, password);
+    }
+
+    internal async Task<RcloneResponse> RunCoreAsync(IReadOnlyList<string> args, CancellationToken token,
+        string? input = null, Action<long>? transferred = null, string? password = null, string? newPassword = null)
+    {
+        var start = CreateStartInfo(args, password);
+        if (newPassword is not null)
+        {
+            start.Environment["DRIVEMOVER_RCLONE_OLD_PASSWORD"] = password ?? "";
+            start.Environment["DRIVEMOVER_RCLONE_NEW_PASSWORD"] = newPassword;
+        }
         var rc = transferred is null ? null : ConfigureRemoteControl(start);
 
         var launch = owned?.BeginLaunch();
@@ -193,6 +215,13 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
             }
         }
     }
+
+    internal Task ProtectImportedAsync(string path, CancellationToken token) =>
+        credentials is null || !OperatingSystem.IsWindows() ? Task.CompletedTask : credentials.ProtectImportedAsync(WithConfig(path), path, token);
+
+    internal Task ExportProtectedAsync(string destination, CancellationToken token) =>
+        credentials is null || !OperatingSystem.IsWindows() ? throw new InvalidOperationException("No managed credential store.") :
+        credentials.ExportAsync(this, configPath, destination, token);
 
     private static HttpClient ConfigureRemoteControl(ProcessStartInfo start)
     {

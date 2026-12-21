@@ -1,0 +1,64 @@
+# Worker queue, activity and automation
+
+## Migration lifecycle
+
+The current-user background worker admits reviewed plans to a persistent FIFO queue. One job owns the transfer slot; each job can have several parallel files within its buffer budget. A queued migration can be paused or stopped before it begins. The desktop and CLI read the same state and controls.
+
+Pause interrupts an active operation and records Pausing followed by Paused. Resume queues the reviewed plan again, revalidates paths, source metadata, account bindings and destination files, and skips existing hash-identical files. Stop requires confirmation, transitions through Stopping to Stopped, and requires explicit Retry (CLI resume) before work restarts. Original files and already verified destination files are retained by either interruption. Interrupted native partial payload files are removed when graceful cleanup succeeds; a replacement backup may remain for recovery. A Yandex upload may leave a cloud-side staging object; its possible location is recorded when a graceful interruption occurs. Google resumable uploads may remain uncommitted at the provider. After a hard crash, the app cannot determine every abandoned provider artifact.
+
+Closing the desktop or disconnecting the CLI leaves the worker running. A computer restart interrupts active jobs; the next worker startup restores them as paused (stopping jobs become stopped) and continues previously queued jobs. The same job ID and reviewed selection are retained. A changed connection or source requires review again. Direct cloud preflight holds the dedicated config lease, so prepare multiple direct plans before starting them; each saved plan can then be submitted while another job runs. Configuration changes remain exclusive while a direct transfer uses the config.
+
+## Desktop
+
+Dashboard and Transfer Activity share Pause/Resume/Retry and confirmed Stop controls. Easy mode hides the expanded dashboard metrics and connection panel while keeping the same active transfer and queue controls. The complete guided Easy migration wizard is a later milestone.
+
+Transfer Activity shows the most recent 45 stored speed samples for the selected/current job, peak speed, retry information and verification counts. Job details show the reviewed selection and current failure context. Filter and load older queue/history entries. The chart uses measured payload transfer samples; speed is a smoothed estimate with no speed asserted during scanning or verification. The discovered total is the approved plan size. Sent bytes are payload bytes written to the destination stream (including retries); verified bytes require filesystem checksum or provider hash agreement. Sent bytes are not a guarantee that a provider committed an object.
+
+The details window exports JSON or CSV to an explicitly selected new file and can queue read-only verification. Settings persist engine, buffer, memory budget, parallelism, bandwidth cap, provider request pacing, zero-copy preference and mode. Zero-copy direct routes retain only application metadata and config locally; mounted drive clients may cache payloads and native filesystem operations may create destination-side temporary files. OS paging is outside the app's control.
+
+Bandwidth pacing is shared across the upload workers for one job and uses a bounded reusable chunk. HTTP requests are paced across the publisher and Rclone processes receive a request-rate target; provider-internal operations, child process bursts and other applications can affect observed provider request rates. A zero setting disables the relevant cap. The recorded throttle wait count measures application pacing delays. Provider throttling responses are still retried according to the provider's retry guidance.
+
+## CLI automation
+
+Examples (replace identifiers with actual job IDs and choose your own paths):
+
+    drivemover drives --json
+    drivemover connections list --json
+    drivemover plan rclone://yd/ rclone://gd/YANDEX --zero-local-copies --json > reviewed.json
+    drivemover start reviewed.json --json
+    drivemover jobs --state Queued --json
+    drivemover status JOB_ID --json
+    drivemover pause JOB_ID --json
+    drivemover resume JOB_ID --json
+    drivemover stop JOB_ID --yes --json
+    drivemover verify JOB_ID --json
+    drivemover report JOB_ID report.json --format json
+    drivemover report JOB_ID report.csv --format csv
+    drivemover diagnostics diagnostics.json
+    drivemover settings show
+    drivemover settings set settings.json
+
+The CLI executable is DriveMover.Cli on the current build. Replace drivemover with dotnet run --project src/DriveMover.Cli -- if running from source. Plan JSON contains reviewed filenames and account binding digests, so store it privately. Start submits the plan to the worker, which revalidates it before uploading. A verify request queues read-only/hash comparison against the same reviewed plan. Control success means the request has been accepted; poll status for its eventual state. Use copy --detach --json to directly plan and submit and receive a job ID. Use --bwlimit MiB/s and --api-rate N to override saved defaults. JSON mode avoids interactive source-cleanup prompts.
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Successful query, accepted control/scheduled job, or completed verified attached copy |
+| 1 | Failure, blocking plan, or incomplete verification |
+| 2 | Usage or invalid input |
+| 3 | Cancellation/detached CLI |
+| 4 | Paused or blocked attached JSON copy |
+| 5 | Stopped attached JSON copy |
+
+Reports include reviewed and verified coverage, measured sent bytes, provider verification scope, sanitized failure context and verification issues. They may include filenames; diagnostics intentionally omit paths, provider configuration and error text. Neither exports credentials. Existing files are preserved. Store reports in a private location when they contain sensitive filenames.
+
+## Testing
+
+Run the deterministic suite with dotnet test DriveMover.sln. It uses isolated temporary synthetic fixtures, mock provider HTTP endpoints and pinned Rclone executable tests. Coverage includes path safety, hashing, conflict handling, authorization/account binding, quota classification, pause/stop/restart, verification, settings and Windows encrypted config storage.
+
+Live provider testing requires two disposable Google Drive and Yandex Disk accounts with an explicitly selected dedicated configuration. Set DRIVEMOVER_RUN_LIVE_SANDBOX=1, DRIVEMOVER_SANDBOX_CONFIG (path), DRIVEMOVER_SANDBOX_GOOGLE and DRIVEMOVER_SANDBOX_YANDEX (remote names). Both remotes must have permission to read and create synthetic fixtures. Run:
+
+    dotnet test --filter FullyQualifiedName~LiveSandboxTests
+
+The opt-in test uploads synthetic text into unique DriveMover-Sandbox folders in the selected accounts, verifies both transfer directions and verifies retry skips. It retains the uniquely named test objects for inspection. Normal CI skips this test; it never uses personal/default remotes. Live provider behavior, actual traffic shaping and provider crash recovery need separate validation with these disposable accounts. Existing mocked tests exercise OAuth errors, throttling, conflict and hash requirements without real credentials.

@@ -89,10 +89,12 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                     if (attempt > 0 && await YandexMatchesAsync(stage, file, access, token)) stageUploaded = true;
                     if (!stageUploaded)
                     {
+                        DriveMover.Application.TransferLimits.RecordRecovery(new RemoteLocation(target.Name, stageFolder).ToString());
                         await UploadYandexStageAsync(sourceReader, source, file, stage, access, chunkMiB, progress, token);
                         stageUploaded = true;
                     }
                     await MoveYandexAsync(stage, final, access, token);
+                    DriveMover.Application.TransferLimits.ClearRecovery(new RemoteLocation(target.Name, stageFolder).ToString());
                 }
                 else throw new NotSupportedException("No create-only publication method for this provider.");
                 return;
@@ -100,8 +102,10 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
             catch (RcloneException ex) when (attempt < 3 && ex.Failure is RcloneFailure.Transient or RcloneFailure.RateLimited or RcloneFailure.Authentication)
             {
                 forceRefresh = ex.Failure == RcloneFailure.Authentication;
+                var delay = ex.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1));
+                DriveMover.Application.TransferLimits.RetryAt = DateTimeOffset.UtcNow + delay;
                 retrying();
-                await Task.Delay(ex.RetryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), token);
+                await Task.Delay(delay, token);
             }
             catch (RcloneException ex) when (destination.Provider == "yandex")
             {
@@ -380,9 +384,10 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                 var size = (int)Math.Min(buffer.Length, file.Length - offset);
                 await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct);
                 if (offset + size == file.Length) await RequireEofAsync(stream, ct);
-                using var content = new ByteArrayContent(buffer, 0, size);
+                using var content = new TrackedChunkContent(buffer, size);
                 content.Headers.ContentType = new("application/octet-stream");
                 content.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + size - 1, file.Length);
+                await DriveMover.Application.TransferLimits.BandwidthAsync(size, ct);
                 using var uploaded = await SendAsync(HttpMethod.Put, session.AbsoluteUri, access, content, ct);
                 offset += size;
                 if (offset == file.Length) await RequireAsync(uploaded, ct);
@@ -503,6 +508,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
 
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
+        await DriveMover.Application.TransferLimits.ApiAsync(token);
         try { return await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token); }
         catch (HttpRequestException ex)
         {
@@ -511,6 +517,18 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
             for (Exception? cause = ex.InnerException; cause is not null; cause = cause.InnerException)
                 if (cause is PrematureSourceEndException) throw new EndOfStreamException("Source stream ended before the reviewed size.");
             throw new RcloneException(RcloneFailure.Transient);
+        }
+    }
+
+    private sealed class TrackedChunkContent(byte[] buffer, int count) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length) { length = count; return true; }
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            await stream.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+            DriveMover.Application.TransferLimits.RecordSent(count);
         }
     }
 
@@ -581,7 +599,9 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
                 try { await source.ReadExactlyAsync(buffer.AsMemory(0, size), token); }
                 catch (EndOfStreamException) { throw new PrematureSourceEndException(); }
                 if (sent + size == length) await RequireEofAsync(source, token);
+                await DriveMover.Application.TransferLimits.BandwidthAsync(size, token);
                 await destination.WriteAsync(buffer.AsMemory(0, size), token);
+                DriveMover.Application.TransferLimits.RecordSent(size);
                 sent += size;
                 report(sent);
             }

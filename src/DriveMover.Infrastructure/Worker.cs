@@ -9,9 +9,10 @@ using DriveMover.Engines.Rclone;
 
 namespace DriveMover.Infrastructure;
 
-internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null, long? Cursor = null, int Offset = 0);
+internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null, long? Cursor = null, int Offset = 0,
+    JobState? State = null, bool Confirmed = false);
 internal sealed record WorkerResponse(Guid Id = default, JobPage? Page = null, JobSummary? Summary = null,
-    MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null);
+    MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null, IReadOnlyList<JobTelemetry>? Telemetry = null);
 internal sealed class WorkerMessageTooLargeException() : IOException("Migration metadata exceeds the worker message limit.");
 
 internal static class WorkerProtocol
@@ -45,8 +46,8 @@ public sealed class WorkerClient(string root)
     public async Task<Guid> SubmitAsync(MigrationPlan plan, CancellationToken token = default) =>
         (await SendAsync(new("submit", Plan: plan), token)).Id;
 
-    public async Task<JobPage> ListPageAsync(long? cursor = null, CancellationToken token = default) =>
-        (await SendAsync(new("list", Cursor: cursor), token)).Page ?? throw new IOException("Worker returned no job page.");
+    public async Task<JobPage> ListPageAsync(long? cursor = null, CancellationToken token = default, JobState? state = null) =>
+        (await SendAsync(new("list", Cursor: cursor, State: state), token)).Page ?? throw new IOException("Worker returned no job page.");
 
     public async Task<JobSummary> GetSummaryAsync(Guid id, CancellationToken token = default) =>
         (await SendAsync(new("summary", id), token)).Summary ?? throw new IOException("Worker job is missing.");
@@ -82,6 +83,15 @@ public sealed class WorkerClient(string root)
     public async Task ResumeAsync(Guid id, CancellationToken token = default) =>
         await SendAsync(new("resume", id), token);
 
+    public async Task CancelAsync(Guid id, bool confirmed, CancellationToken token = default) =>
+        await SendAsync(new("cancel", id, Confirmed: confirmed), token);
+
+    public async Task VerifyAsync(Guid id, CancellationToken token = default) =>
+        await SendAsync(new("verify", id), token);
+
+    public async Task<IReadOnlyList<JobTelemetry>> GetTelemetryAsync(Guid id, CancellationToken token = default) =>
+        (await SendAsync(new("telemetry", id), token)).Telemetry ?? [];
+
     public async Task StopAsync(CancellationToken token = default) => await SendAsync(new("stop"), token);
 
     private async Task<WorkerResponse> SendAsync(WorkerRequest request, CancellationToken token)
@@ -103,52 +113,84 @@ public sealed class WorkerClient(string root)
     private void StartWorker()
     {
         var executable = Environment.ProcessPath ?? throw new IOException("Worker executable unavailable.");
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+        // A detached Windows worker must not inherit a CLI caller's stdout pipe.
+        // ShellExecute launches a separate hidden process without passing the caller's handles.
+        var start = new ProcessStartInfo(executable) { UseShellExecute = OperatingSystem.IsWindows(),
+            WindowStyle = ProcessWindowStyle.Hidden, CreateNoWindow = true };
+        if (!OperatingSystem.IsWindows())
+        {
+            start.RedirectStandardOutput = true;
+            start.RedirectStandardError = true;
+            start.RedirectStandardInput = true;
+        }
         if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(Assembly.GetEntryAssembly()!.Location);
         start.ArgumentList.Add("--worker");
-        start.Environment["DRIVEMOVER_STATE_DIR"] = root;
+        start.ArgumentList.Add("--state-dir");
+        start.ArgumentList.Add(root);
         using var process = Process.Start(start) ?? throw new IOException("Could not start background worker.");
+        if (!OperatingSystem.IsWindows()) process.StandardInput.Close();
     }
 }
 
-public sealed class WorkerHost(AppRuntime runtime)
+public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.MigrationRouter? router = null)
 {
     private readonly object _gate = new();
-    private CancellationTokenSource? _activeCancellation;
-    private Guid _activeId;
+    private readonly DriveMover.Application.MigrationRouter _router = router ?? runtime.Router;
+    private ActiveJob? _active;
+    private bool _shuttingDown;
+    private bool _queueFaulted;
+    private string? _recoveryWarning;
 
     public async Task RunAsync(CancellationToken token = default)
     {
-        // The exclusive lock survives UI/CLI disconnect and is released automatically on process exit.
         FileStream lease;
         try { lease = new FileStream(Path.Combine(runtime.Root, "worker.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException) { return; }
         using (lease)
         {
-            RecoverProcesses();
             var store = new JobStore(runtime.Root);
             store.RecoverInterrupted();
-            while (!token.IsCancellationRequested)
+            lock (_gate)
             {
-                using var pipe = new NamedPipeServerStream(WorkerProtocol.PipeName(runtime.Root), PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                await pipe.WaitForConnectionAsync(token);
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                try
+                _recoveryWarning = RecoverProcesses();
+                PumpQueue(store);
+            }
+            try
+            {
+                while (!token.IsCancellationRequested)
                 {
-                    var request = await WorkerProtocol.ReadAsync<WorkerRequest>(pipe, timeout.Token);
-                    WorkerResponse response;
-                    try { response = Handle(store, request); }
-                    catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException)
-                    { response = new(Error: ex.Message); }
-                    catch (Microsoft.Data.Sqlite.SqliteException) { response = new(Error: "Worker could not read or update the job database."); }
-                    try { await WorkerProtocol.WriteAsync(pipe, response, timeout.Token); }
-                    catch (WorkerMessageTooLargeException ex) { await WorkerProtocol.WriteAsync(pipe, new WorkerResponse(Error: ex.Message), timeout.Token); }
-                    if (request.Command == "stop" && response.Error is null) return;
+                    using var pipe = new NamedPipeServerStream(WorkerProtocol.PipeName(runtime.Root), PipeDirection.InOut, 1,
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    await pipe.WaitForConnectionAsync(token);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                    try
+                    {
+                        var request = await WorkerProtocol.ReadAsync<WorkerRequest>(pipe, timeout.Token);
+                        WorkerResponse response;
+                        try { response = Handle(store, request); }
+                        catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
+                        { response = new(Error: DiagnosticRedactor.Redact(ex.Message)); }
+                        catch (Microsoft.Data.Sqlite.SqliteException) { response = new(Error: "Worker could not read or update the job database."); }
+                        try { await WorkerProtocol.WriteAsync(pipe, response, timeout.Token); }
+                        catch (WorkerMessageTooLargeException ex) { await WorkerProtocol.WriteAsync(pipe, new WorkerResponse(Error: ex.Message), timeout.Token); }
+                        if (request.Command == "stop" && response.Error is null) return;
+                    }
+                    catch (Exception ex) when (ex is IOException or JsonException or OperationCanceledException) { }
                 }
-                catch (Exception ex) when (ex is IOException or JsonException or OperationCanceledException) { }
+            }
+            finally
+            {
+                Task? completion;
+                lock (_gate)
+                {
+                    _shuttingDown = true;
+                    if (_active is { } active && active.Current.State == JobState.Running)
+                        RequestInterrupt(store, active, stop: false);
+                    completion = _active?.Execution;
+                }
+                if (completion is not null) await completion;
             }
         }
     }
@@ -157,93 +199,253 @@ public sealed class WorkerHost(AppRuntime runtime)
     {
         lock (_gate)
         {
-            if (request.Command == "list") return new(Page: store.ListSummaries(request.Cursor) with { ActiveJobId = _activeId == Guid.Empty ? null : _activeId });
-            if (request.Command == "summary") return new(Summary: store.GetSummary(request.Id) ?? throw new IOException("Worker job is missing."));
-            if (request.Command == "plan") return new(Plan: store.GetPlan(request.Id) ?? throw new IOException("Reviewed plan is missing."));
-            if (request.Command == "verification") return new(Verification: store.GetVerificationPage(request.Id, request.Offset));
-            if (request.Command == "pause")
+            if (!_queueFaulted && _active is { } active && active.Clock.Elapsed - active.LastCheckpoint >= TimeSpan.FromSeconds(1) &&
+                request.Command is "list" or "summary" or "telemetry")
             {
-                if (_activeId != request.Id || _activeCancellation is null) throw new IOException("Job is not running.");
-                _activeCancellation.Cancel();
-                return new(request.Id);
+                active.Current = active.Current with { Telemetry = active.Sample(active.Current.Progress, terminal: false) };
+                store.Save(active.Current);
             }
-            if (_activeCancellation is not null) throw new IOException("A migration is already running.");
-            if (request.Command == "stop") return new();
-            if (RecoverProcesses() is { } recoveryError) throw new IOException(recoveryError);
-            StoredJob job;
-            if (request.Command == "submit" && request.Plan is { CanStart: true } plan)
+            switch (request.Command)
             {
-                runtime.Router.Select(plan.Request);
-                job = new(Guid.NewGuid(), plan, JobState.Queued,
-                    new(MigrationPhase.Scanning, plan.TotalBytes, 0, plan.Files.Count, 0));
-                store.Save(job);
+                case "list":
+                    PumpQueue(store);
+                    return new(Page: store.ListSummaries(request.Cursor, request.State) with
+                    {
+                        ActiveJobId = _active?.Current.Id, Counts = store.Counts(), RecoveryWarning = _recoveryWarning
+                    });
+                case "summary":
+                    return new(Summary: store.GetSummary(request.Id) ?? throw new IOException("Worker job is missing."));
+                case "plan":
+                    return new(Plan: store.GetPlan(request.Id) ?? throw new IOException("Reviewed plan is missing."));
+                case "verification":
+                    return new(Verification: store.GetVerificationPage(request.Id, request.Offset));
+                case "telemetry":
+                    return new(Telemetry: store.GetTelemetry(request.Id));
+                case "stop":
+                    if (_active is not null) throw new IOException("Stop or pause the running migration before stopping the worker.");
+                    _shuttingDown = true;
+                    return new();
+                case "submit" when request.Plan is { CanStart: true } plan:
+                    _router.Select(plan.Request);
+                    var submitted = new StoredJob(Guid.NewGuid(), plan, JobState.Queued, QueuedProgress(plan));
+                    store.Save(submitted, recordAttempt: false);
+                    PumpQueue(store);
+                    return new(submitted.Id);
+                case "pause":
+                case "cancel":
+                    if (request.Command == "cancel" && !request.Confirmed)
+                        throw new IOException("Confirm stopping the migration.");
+                    Interrupt(store, request.Id, request.Command == "cancel");
+                    PumpQueue(store);
+                    return new(request.Id);
+                case "resume":
+                case "verify":
+                    var existing = store.Get(request.Id) ?? throw new IOException("Worker job is missing.");
+                    var verifyOnly = request.Command == "verify" || existing.VerifyOnly;
+                    if (existing.State is JobState.Queued or JobState.Running)
+                    {
+                        if (existing.VerifyOnly != verifyOnly) throw new IOException("The job has already been scheduled for another operation.");
+                        return new(request.Id);
+                    }
+                    if (existing.State is JobState.Pausing or JobState.Stopping)
+                        throw new IOException("Wait for the current interruption to finish.");
+                    if (!verifyOnly && existing.State == JobState.Verified)
+                        throw new IOException("The verified migration is complete.");
+                    store.Save(existing with
+                    {
+                        State = JobState.Queued, Progress = QueuedProgress(existing.Plan),
+                        Error = null, Result = verifyOnly ? existing.Result : null, Telemetry = null, VerifyOnly = verifyOnly
+                    }, recordAttempt: false);
+                    PumpQueue(store);
+                    return new(request.Id);
+                default:
+                    throw new IOException("Unknown command or invalid reviewed plan.");
             }
-            else if (request.Command == "resume")
-            {
-                job = store.Get(request.Id) is { State: JobState.Paused or JobState.Failed or JobState.Blocked } existing
-                    ? existing : throw new IOException("Only paused, blocked or failed jobs can resume.");
-            }
-            else throw new IOException("Unknown command or invalid reviewed plan.");
-            _activeCancellation = new();
-            _activeId = job.Id;
-            _ = ExecuteAsync(store, job, _activeCancellation);
-            return new(job.Id);
         }
+    }
+
+    private static MigrationProgress QueuedProgress(MigrationPlan plan) =>
+        new(MigrationPhase.Queued, plan.TotalBytes, 0, plan.Files.Count, 0, ActualBytesCopied: 0, VerifiedBytes: 0, SentBytes: 0);
+
+    private void Interrupt(JobStore store, Guid id, bool stop)
+    {
+        if (_active is { } active && active.Current.Id == id)
+        {
+            RequestInterrupt(store, active, stop);
+            return;
+        }
+        var job = store.Get(id) ?? throw new IOException("Worker job is missing.");
+        if (job.State == JobState.Stopped && stop || job.State == JobState.Paused && !stop) return;
+        if (job.State == JobState.Queued || stop && job.State is JobState.Paused or JobState.Failed or JobState.Blocked or JobState.Unverified)
+        {
+            store.Save(job with
+            {
+                State = stop ? JobState.Stopped : JobState.Paused,
+                Progress = job.Progress with { Phase = stop ? MigrationPhase.Stopped : MigrationPhase.Paused },
+                Telemetry = null
+            }, recordAttempt: false);
+            return;
+        }
+        throw new IOException("That migration cannot be interrupted in its current state.");
+    }
+
+    private static void RequestInterrupt(JobStore store, ActiveJob active, bool stop)
+    {
+        if (active.Current.State == JobState.Stopping || !stop && active.Current.State == JobState.Pausing) return;
+        active.Current = active.Current with
+        {
+            State = stop ? JobState.Stopping : JobState.Pausing,
+            Progress = active.Current.Progress with { Phase = stop ? MigrationPhase.Stopping : MigrationPhase.Pausing },
+            Telemetry = active.Current.Telemetry is { } sample ? sample with { BytesPerSecond = 0, EtaSeconds = null } : null
+        };
+        store.Save(active.Current);
+        active.CancellationTask ??= CancelSafelyAsync(active.Cancellation);
+    }
+
+    private static async Task CancelSafelyAsync(CancellationTokenSource cancellation)
+    {
+        try { await cancellation.CancelAsync(); }
+        catch (AggregateException) { /* The token was cancelled; the engine owns child shutdown. */ }
+    }
+
+    private void PumpQueue(JobStore store)
+    {
+        if (_shuttingDown || _queueFaulted || _active is not null) return;
+        var next = store.NextQueued();
+        if (next is null) return;
+        _recoveryWarning = RecoverProcesses();
+        if (_recoveryWarning is not null) return;
+        var phase = next.VerifyOnly ? MigrationPhase.Verifying : MigrationPhase.Scanning;
+        var current = next with { State = JobState.Running, Attempt = next.Attempt + 1, Error = null,
+            Progress = QueuedProgress(next.Plan) with { Phase = phase }, Telemetry = null };
+        var active = new ActiveJob(current);
+        active.Current = current with { Telemetry = active.Sample(current.Progress, terminal: false) };
+        store.Save(active.Current);
+        _active = active;
+        active.Execution = Task.Run(() => ExecuteAsync(store, active));
     }
 
     private string? RecoverProcesses()
     {
         try { return runtime.OwnedProcesses.Recover(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        { return "Worker process ownership could not be established. New transfers are blocked until the recovery records can be read."; }
+        { return "Worker process ownership could not be established. New transfers are blocked until recovery records can be read."; }
     }
 
-    private async Task ExecuteAsync(JobStore store, StoredJob job, CancellationTokenSource cancellation)
+    private async Task ExecuteAsync(JobStore store, ActiveJob active)
     {
-        // Yield so IPC can return the durable job ID before the engine begins scanning.
-        await Task.Yield();
-        var current = job with { State = JobState.Running, Attempt = job.Attempt + 1, Error = null };
-        var sync = new object();
-        var last = DateTime.MinValue;
+        var job = active.Current;
         var reporter = new InlineProgress(progress =>
-        {
-            lock (sync)
-            {
-                current = current with { Progress = progress };
-                if (DateTime.UtcNow - last < TimeSpan.FromSeconds(1)) return;
-                store.Save(current);
-                last = DateTime.UtcNow;
-            }
-        });
-        try
-        {
-            store.Save(current);
-            var result = await runtime.Router.ExecutePlanAsync(job.Plan, reporter, cancellation.Token);
-            var verified = result.VerificationIssues is not { Count: > 0 };
-            current = current with { State = verified ? JobState.Verified : JobState.Unverified, Result = result,
-                Progress = new(verified ? MigrationPhase.Completed : MigrationPhase.Unverified, job.Plan.TotalBytes,
-                    job.Plan.TotalBytes, job.Plan.Files.Count, result.FilesVerified, ActualBytesCopied: result.BytesCopied) };
-        }
-        catch (OperationCanceledException)
-        {
-            current = current with { State = JobState.Paused, Progress = current.Progress with { Phase = MigrationPhase.Paused } };
-        }
-        catch (RcloneException ex) when (ex.Failure is RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication)
-        {
-            current = current with { State = JobState.Blocked, Progress = current.Progress with { Phase = MigrationPhase.Blocked }, Error = ex.Message };
-        }
-        catch (Exception ex)
-        {
-            current = current with { State = JobState.Failed, Progress = current.Progress with { Phase = MigrationPhase.Failed },
-                Error = ex is IOException or ArgumentException or NotSupportedException or UnauthorizedAccessException ? ex.Message : "Worker operation failed." };
-        }
-        finally
         {
             lock (_gate)
             {
-                try { store.Save(current); }
-                finally { cancellation.Dispose(); _activeCancellation = null; _activeId = Guid.Empty; }
+                if (_active != active) return;
+                var previous = active.Current.Progress.Phase;
+                if (active.Current.State == JobState.Pausing) progress = progress with { Phase = MigrationPhase.Pausing };
+                if (active.Current.State == JobState.Stopping) progress = progress with { Phase = MigrationPhase.Stopping };
+                active.Current = active.Current with { Progress = progress };
+                if (active.Clock.Elapsed - active.LastCheckpoint < TimeSpan.FromSeconds(1) && previous == progress.Phase) return;
+                active.Current = active.Current with { Telemetry = active.Sample(progress, terminal: false) };
+                store.Save(active.Current);
             }
+        });
+
+        MigrationResult? result = null;
+        Exception? failure = null;
+        try
+        {
+            result = job.VerifyOnly
+                ? await _router.VerifyPlanAsync(job.Plan, reporter, active.Cancellation.Token)
+                : await _router.ExecutePlanAsync(job.Plan, reporter, active.Cancellation.Token);
+        }
+        catch (Exception ex) { failure = ex; }
+
+        lock (_gate)
+        {
+            var current = active.Current;
+            if (result is not null)
+            {
+                var verified = result.VerificationIssues is not { Count: > 0 };
+                var copied = job.VerifyOnly ? job.Result?.BytesCopied : result.BytesCopied;
+                result = result with { BytesCopied = copied };
+                current = current with { State = verified ? JobState.Verified : JobState.Unverified, Result = result,
+                    Progress = current.Progress with
+                    {
+                        Phase = verified ? MigrationPhase.Completed : MigrationPhase.Unverified,
+                        TotalBytes = job.Plan.TotalBytes,
+                        TransferredBytes = job.VerifyOnly ? result.BytesVerified : current.Progress.TransferredBytes,
+                        TotalFiles = job.Plan.Files.Count, VerifiedFiles = result.FilesVerified, VerifiedBytes = result.BytesVerified,
+                        ActualBytesCopied = copied, RetryAt = null
+                    } };
+            }
+            else if (failure is OperationCanceledException || active.Cancellation.IsCancellationRequested)
+            {
+                var stopped = current.State == JobState.Stopping;
+                current = current with
+                {
+                    State = stopped ? JobState.Stopped : JobState.Paused,
+                    Progress = current.Progress with { Phase = stopped ? MigrationPhase.Stopped : MigrationPhase.Paused, RetryAt = null },
+                    Error = "Interrupted files will be revalidated on retry. Completed destination files and originals are retained." +
+                        (failure is OperationCanceledException && failure.Message.StartsWith("Cloud ", StringComparison.Ordinal)
+                            ? " " + DiagnosticRedactor.Redact(failure.Message) : "")
+                };
+            }
+            else
+            {
+                var blocked = failure is RcloneException { Failure: RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication };
+                current = current with
+                {
+                    State = blocked ? JobState.Blocked : JobState.Failed,
+                    Progress = current.Progress with { Phase = blocked ? MigrationPhase.Blocked : MigrationPhase.Failed, RetryAt = null },
+                    Error = failure is IOException or ArgumentException or NotSupportedException or UnauthorizedAccessException
+                        ? DiagnosticRedactor.Redact(failure.Message) : "Worker operation failed."
+                };
+            }
+            current = current with { Telemetry = active.Sample(current.Progress, terminal: true,
+                errorCount: current.Result?.VerificationIssues?.Count ?? (failure is null || failure is OperationCanceledException ? 0 : 1)) };
+            try { store.Save(current); }
+            catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                _queueFaulted = true;
+                _recoveryWarning = "The final job state could not be saved. Restart the worker after checking its state directory.";
+            }
+            // Keep the single-worker slot until the engine has stopped and state is durable.
+            _active = null;
+            PumpQueue(store);
+        }
+        if (active.CancellationTask is not null) await active.CancellationTask;
+        active.Cancellation.Dispose();
+    }
+
+    private sealed class ActiveJob(StoredJob job)
+    {
+        public StoredJob Current { get; set; } = job;
+        public CancellationTokenSource Cancellation { get; } = new();
+        public Task? Execution { get; set; }
+        public Task? CancellationTask { get; set; }
+        public Stopwatch Clock { get; } = Stopwatch.StartNew();
+        public TimeSpan LastCheckpoint { get; private set; }
+        private long _lastSent;
+        private double _rate;
+
+        public JobTelemetry Sample(MigrationProgress progress, bool terminal, int errorCount = 0)
+        {
+            var elapsed = Clock.Elapsed;
+            var sent = progress.SentBytes ?? progress.ActualBytesCopied ?? 0;
+            var seconds = (elapsed - LastCheckpoint).TotalSeconds;
+            if (progress.Phase == MigrationPhase.Copying && !terminal && seconds >= 0.1)
+            {
+                var latest = Math.Max(0, sent - _lastSent) / seconds;
+                _rate = _rate <= 0 ? latest : 0.65 * _rate + 0.35 * latest;
+            }
+            else if (terminal || progress.Phase != MigrationPhase.Copying) _rate = 0;
+            _lastSent = sent;
+            LastCheckpoint = elapsed;
+            var eta = _rate > 0 && progress.TotalBytes > progress.TransferredBytes
+                ? (double?)(progress.TotalBytes - progress.TransferredBytes) / _rate : null;
+            return new(DateTimeOffset.UtcNow, Current.Attempt, progress.Phase, sent,
+                progress.VerifiedBytes ?? 0, Math.Max(Current.Plan.TotalBytes, progress.TotalBytes),
+                _rate, eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount);
         }
     }
 

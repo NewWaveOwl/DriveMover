@@ -129,7 +129,8 @@ public partial class MigrationDialog : Window
             new MigrationFilter(IncludeBox.Text ?? "", ExcludeBox.Text ?? "", ExtensionsBox.Text ?? "",
                 OptionalSize(MinBox.Text), OptionalSize(MaxBox.Text)),
             ParallelBox.SelectedItem is int parallel ? parallel : 1,
-            BudgetBox.SelectedItem is int budget ? budget : 256, selection);
+            BudgetBox.SelectedItem is int budget ? budget : 256, selection,
+            _seed?.BandwidthLimitMiB ?? 0, _seed?.ApiRequestsPerSecond ?? 0);
     }
 
     private async void PlanClick(object? sender, RoutedEventArgs e)

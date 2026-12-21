@@ -3,14 +3,19 @@ using DriveMover.Domain;
 using DriveMover.Engines.Native;
 using DriveMover.Infrastructure;
 using DriveMover.Engines.Rclone;
+using System.Text.Json;
 
-if (args is ["--worker"])
+if (args is ["--worker"] or ["--worker", "--state-dir", _])
 {
-    await new WorkerHost(new AppRuntime(workerProcess: true)).RunAsync();
+    await new WorkerHost(new AppRuntime(args.Length == 3 ? args[2] : null, workerProcess: true)).RunAsync();
     return 0;
 }
 
-if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "pause" or "resume" or "worker")
+var json = args.Contains("--json");
+args = args.Where(arg => arg != "--json").ToArray();
+void WriteJson<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value, MigrationReports.Json));
+
+if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker")
 {
     using var cts = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -24,7 +29,9 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "pause"
             case ["rclone", "install", var archive]:
                 await runtime.Provisioner.InstallAsync(archive, cts.Token); break;
             case ["connections", "list"]:
-                foreach (var remote in await runtime.Connections.ListAsync(cts.Token))
+                var remotes = await runtime.Connections.ListAsync(cts.Token);
+                if (json) { WriteJson(remotes); break; }
+                foreach (var remote in remotes)
                     Console.WriteLine($"{remote.Name}\t{remote.Provider}\t{remote.Scope}\t{remote.Endpoint.Path}");
                 break;
             case ["connections", "connect", var name, var provider, var scope]:
@@ -41,18 +48,40 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "pause"
                 await runtime.Connections.ImportAsync(path, cts.Token); break;
             case ["connections", "export", var path]:
                 await runtime.Connections.ExportAsync(path, cts.Token); break;
+            case ["jobs", "--state", var filter] when Enum.TryParse<JobState>(filter, true, out _):
             case ["jobs"]:
+            case ["list"]:
                 long? cursor = null;
+                var state = args.Length == 3 ? Enum.Parse<JobState>(args[2], true) : (JobState?)null;
+                var summaries = new List<JobSummary>();
                 do
                 {
-                    var page = await runtime.Worker.ListPageAsync(cursor, cts.Token);
-                    foreach (var job in page.Jobs)
+                    var page = await runtime.Worker.ListPageAsync(cursor, cts.Token, state);
+                    if (json) summaries.AddRange(page.Jobs);
+                    else foreach (var job in page.Jobs)
                         Console.WriteLine($"{job.Id}\t{job.State}\t{job.Progress.Percent:F1}%\t{job.Progress.VerifiedFiles}/{job.Progress.TotalFiles}\t{job.Error}");
                     cursor = page.NextCursor;
                 } while (cursor.HasValue);
+                if (json) WriteJson(summaries);
+                break;
+            case ["status", var id] when Guid.TryParse(id, out var statusId):
+                var status = await runtime.Worker.GetSummaryAsync(statusId, cts.Token);
+                if (json) WriteJson(status);
+                else Console.WriteLine($"{status.Id}\t{status.State}\t{status.Progress.Percent:F1}%\t{status.Progress.VerifiedFiles}/{status.Progress.TotalFiles}");
+                break;
+            case ["start", var path]:
+                await using (var stream = File.OpenRead(path))
+                {
+                    var plan = await JsonSerializer.DeserializeAsync<MigrationPlan>(stream, MigrationReports.Json, cts.Token)
+                        ?? throw new IOException("Reviewed plan is missing.");
+                    if (!plan.CanStart) throw new IOException("The reviewed plan contains blocking issues.");
+                    var submitted = await runtime.Worker.SubmitAsync(plan, cts.Token);
+                    if (json) WriteJson(new { Id = submitted }); else Console.WriteLine(submitted);
+                }
                 break;
             case ["jobs", "detail", var id] when Guid.TryParse(id, out var detailId):
                 var detail = await runtime.Worker.GetSummaryAsync(detailId, cts.Token);
+                if (json) { WriteJson(detail); break; }
                 var reviewed = await runtime.Worker.GetPlanAsync(detailId, cts.Token);
                 Console.WriteLine($"{detail.Id}\t{detail.State}\t{detail.Request.SourcePath} → {detail.Request.DestinationPath}\nReviewed files: {reviewed.Files.Count:N0}; verified: {detail.Result?.FilesVerified ?? 0:N0}");
                 for (var offset = 0; offset < (detail.Result?.IssueCount ?? 0); offset += JobStore.PageSize)
@@ -61,26 +90,46 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "pause"
                 break;
             case ["jobs", "plan", var id] when Guid.TryParse(id, out var planId):
                 var storedPlan = await runtime.Worker.GetPlanAsync(planId, cts.Token);
-                Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(storedPlan, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                WriteJson(storedPlan);
                 break;
             case ["pause", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.PauseAsync(jobId, cts.Token); break;
             case ["resume", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.ResumeAsync(jobId, cts.Token); break;
+            case ["stop" or "cancel", var id, "--yes"] when Guid.TryParse(id, out var stopId):
+                await runtime.Worker.CancelAsync(stopId, true, cts.Token); break;
+            case ["stop" or "cancel", _]: throw new ArgumentException("Use --yes to confirm stopping the migration.");
+            case ["verify", var id] when Guid.TryParse(id, out var verifyId):
+                await runtime.Worker.VerifyAsync(verifyId, cts.Token); break;
+            case ["report", var id, var path, "--format", var format] when Guid.TryParse(id, out var reportId) && format is "json" or "csv":
+                await MigrationReports.ExportAsync(runtime.Worker, reportId, path, format == "csv", cts.Token); break;
+            case ["diagnostics", var path]:
+                await MigrationReports.DiagnosticsAsync(runtime.Worker, path, cts.Token); break;
+            case ["settings", "show"]:
+                WriteJson(runtime.Settings.Load()); break;
+            case ["settings", "set", var path]:
+                await using (var stream = File.OpenRead(path))
+                    runtime.Settings.Save(await JsonSerializer.DeserializeAsync<AppSettings>(stream, MigrationReports.Json, cts.Token)
+                        ?? throw new IOException("Settings are missing."));
+                break;
             case ["worker", "stop"]:
                 await runtime.Worker.StopAsync(cts.Token); break;
             default: throw new ArgumentException("Unknown connection, Rclone or worker command. See CLI help.");
         }
+        if (json && args[0] is "pause" or "resume" or "stop" or "cancel" or "verify" or "report" or "diagnostics") WriteJson(new { Accepted = true });
         return 0;
     }
     catch (OperationCanceledException) { return 3; }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidOperationException or HttpRequestException)
-    { Console.Error.WriteLine(ex.Message); return 1; }
+    { Console.Error.WriteLine(DiagnosticRedactor.Redact(ex.Message)); return ex is ArgumentException ? 2 : 1; }
+    catch (JsonException) { Console.Error.WriteLine("Invalid JSON input."); return 2; }
 }
 
 if (args.Length == 1 && args[0] == "drives")
 {
-    foreach (var drive in new LocalStorageDiscovery().Discover())
+    var drives = new LocalStorageDiscovery().Discover();
+    if (json) { WriteJson(drives); return 0; }
+    foreach (var drive in drives)
         Console.WriteLine($"{drive.Name}\t{drive.ConnectionDescription}\t{drive.Path}");
     return 0;
 }
@@ -94,8 +143,11 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
         var native = new NativeTransferEngine();
         var runtime = new AppRuntime();
         var router = runtime.Router;
-        var request = ParseRequest(args);
+        var request = ParseRequest(args, runtime.Settings.Load());
         var plan = await router.PlanAsync(request, cts.Token);
+        if (json && args[0] == "plan") { WriteJson(plan); return plan.CanStart ? 0 : 1; }
+        if (!json)
+        {
         Console.WriteLine($"Selected {plan.Files.Count:N0} files ({plan.TotalBytes:N0} bytes), {plan.SkippedEntries:N0} skipped entries.");
         Console.WriteLine($"To transfer: {plan.TransferBytes:N0} bytes. Identical: {plan.IdenticalFiles}. Conflicts: {plan.Conflicts}.");
         Console.WriteLine($"Workers: {plan.EffectiveParallelTransfers} × {request.BufferMiB} MiB. {(RemoteLocation.IsRemote(request.DestinationPath) ? "Provider" : "Filesystem")} free space: {plan.AvailableBytes?.ToString("N0") ?? "unknown"}.");
@@ -103,28 +155,30 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
             Console.WriteLine($"{(issue.IsBlocking ? "BLOCKED" : "NOTE")}: {issue.Path}: {issue.Message}");
         foreach (var file in plan.Files.Where(file => args[0] == "plan" || file.Disposition != FileDisposition.Copy))
             Console.WriteLine($"{file.Disposition}\t{file.RelativePath}\t{file.Length}\t{file.DestinationPath}");
+        }
         if (!plan.CanStart) return 1;
         if (args[0] == "plan") return 0;
 
         var worker = runtime.Worker;
         var jobId = await worker.SubmitAsync(plan, cts.Token);
-        Console.WriteLine($"Worker job: {jobId}");
-        if (args.Contains("--detach")) return 0;
+        if (!json) Console.WriteLine($"Worker job: {jobId}");
+        if (args.Contains("--detach")) { if (json) WriteJson(new { Id = jobId }); return 0; }
         JobSummary job;
         try
         {
             do
             {
                 job = await worker.GetSummaryAsync(jobId, cts.Token);
-                Console.WriteLine($"{job.State} · {job.Progress.Phase}: {job.Progress.Percent:F1}% · {job.Progress.VerifiedFiles}/{job.Progress.TotalFiles} verified");
-                if (job.State is JobState.Queued or JobState.Running) await Task.Delay(1000, cts.Token);
-            } while (job.State is JobState.Queued or JobState.Running);
+                if (!json) Console.WriteLine($"{job.State} · {job.Progress.Phase}: {job.Progress.Percent:F1}% · {job.Progress.VerifiedFiles}/{job.Progress.TotalFiles} verified");
+                if (job.State is JobState.Queued or JobState.Running or JobState.Pausing or JobState.Stopping) await Task.Delay(1000, cts.Token);
+            } while (job.State is JobState.Queued or JobState.Running or JobState.Pausing or JobState.Stopping);
         }
         catch (OperationCanceledException)
         {
-            Console.WriteLine($"Detached from worker. Use pause {jobId} to pause the migration.");
+            Console.Error.WriteLine($"Detached from worker. Use pause {jobId} to pause the migration.");
             return 3;
         }
+        if (json) { WriteJson(job); return job.State == JobState.Verified ? 0 : job.State == JobState.Stopped ? 5 : job.State is JobState.Paused or JobState.Blocked ? 4 : 1; }
         if (job.Result is not { } result) { Console.Error.WriteLine(job.Error ?? job.State.ToString()); return 1; }
         Console.WriteLine($"{(result.ProviderVerified ? "Provider hash" : "Filesystem")} verified {result.FilesVerified} files ({result.BytesVerified:N0} bytes). Originals preserved.");
         if (!result.ProviderVerified) Console.WriteLine("Cloud-provider upload completion requires independent confirmation.");
@@ -158,8 +212,8 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
     }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or InvalidOperationException)
     {
-        Console.Error.WriteLine(ex.Message);
-        return 1;
+        Console.Error.WriteLine(DiagnosticRedactor.Redact(ex.Message));
+        return ex is ArgumentException ? 2 : 1;
     }
 }
 
@@ -171,11 +225,14 @@ DriveMover CLI — local and direct cloud migration
   connections connect <name> drive <drive.readonly|drive.file|drive>
   connections connect <name> yandex
   connections import <config> | export <encrypted-config>
-  jobs | jobs detail <job-id> | jobs plan <job-id> | pause <job-id> | resume <job-id> | worker stop
+  jobs [--state State] | status <job-id> | jobs detail <job-id> | jobs plan <job-id>
+  start <reviewed-plan.json> | pause <job-id> | resume <job-id> | stop <job-id> --yes
+  verify <job-id> | report <job-id> <path> --format json|csv | diagnostics <path>
+  settings show | settings set <settings.json> | worker stop
   plan <source> <existing-destination-folder> [options]
   copy <source> <existing-destination-folder> [buffer-MiB] [options]
 
-Options: --buffer MiB --parallel N --budget MiB
+Options: --buffer MiB --parallel N --budget MiB --bwlimit MiB/s --api-rate N --json
          --include 'glob;glob' --exclude 'glob;glob' --extensions 'jpg;pdf'
          --min-bytes N --max-bytes N --select 'relative;relative'
          --keep-both | --replace-approved
@@ -185,15 +242,17 @@ Replacement approval applies to the reviewed destination. A move requires separa
 """);
 return args.Length == 0 ? 0 : 2;
 
-static MigrationRequest ParseRequest(string[] args)
+static MigrationRequest ParseRequest(string[] args, AppSettings defaults)
 {
-    var buffer = 64;
-    var parallel = 1;
-    var budget = 256;
+    var buffer = defaults.BufferMiB;
+    var parallel = defaults.ParallelTransfers;
+    var budget = defaults.MemoryBudgetMiB;
+    var bandwidth = defaults.BandwidthLimitMiB;
+    var apiRate = defaults.ApiRequestsPerSecond;
     var action = MigrationAction.Copy;
     var policy = ConflictPolicy.VerifyOrFail;
-    var engine = EnginePreference.Automatic;
-    var zero = false;
+    var engine = defaults.Engine;
+    var zero = defaults.ZeroLocalFileCopies;
     string include = "", exclude = "", extensions = "";
     long? minimum = null, maximum = null;
     string[]? selected = null;
@@ -218,6 +277,8 @@ static MigrationRequest ParseRequest(string[] args)
             case "--buffer": buffer = IntValue(name); break;
             case "--parallel": parallel = IntValue(name); break;
             case "--budget": budget = IntValue(name); break;
+            case "--bwlimit": bandwidth = IntValue(name); break;
+            case "--api-rate": apiRate = IntValue(name); break;
             case "--include": include = Value(name); break;
             case "--exclude": exclude = Value(name); break;
             case "--extensions": extensions = Value(name); break;
@@ -237,7 +298,7 @@ static MigrationRequest ParseRequest(string[] args)
         }
     }
     return new MigrationRequest(args[1], args[2], buffer, zero, engine, action, policy,
-        new MigrationFilter(include, exclude, extensions, minimum, maximum), parallel, budget, selected);
+        new MigrationFilter(include, exclude, extensions, minimum, maximum), parallel, budget, selected, bandwidth, apiRate);
 }
 
 sealed class ConsoleProgress : IProgress<MigrationProgress>
