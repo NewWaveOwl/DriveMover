@@ -4,3 +4,5 @@ MicroCom | https://github.com/kekekeks/MicroCom/blob/cd2fa3c89525fbe7b46bd13f9ec
 Microsoft.Data.Sqlite | https://github.com/dotnet/dotnet/blob/70751fcf866e05a69b085a8d9e233b5da81aef80/LICENSE.TXT
 SQLitePCLRaw | https://github.com/ericsink/SQLitePCL.raw/blob/ed046114d5a30534e13294d94d78eb73de896ad4/LICENSE.TXT
 Tmds.DBus | https://github.com/tmds/Tmds.DBus/blob/b4a7fed0b878f74cb54f7cca84d2889af4e596ba/COPYING
+ModelContextProtocol | https://github.com/modelcontextprotocol/csharp-sdk/blob/4e4544d127659e0966aeaa404c12932cc0e1572f/LICENSE
+Microsoft.Extensions.AI | https://github.com/dotnet/extensions/blob/ec513f282588f3913b27da41b51bca01c333b3a7/LICENSE

@@ -53,6 +53,16 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         return await CreatePlanAsync(request, cancellationToken);
     }
 
+    public async Task<MigrationPlan> PlanBoundAsync(MigrationRequest request, string sourceBinding, string destinationBinding,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceBinding);
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationBinding);
+        using var lease = connections.AcquireLease();
+        using var limits = TransferLimits.Begin(request);
+        return await CreatePlanAsync(request, cancellationToken, sourceBinding, destinationBinding);
+    }
+
     private async Task<MigrationPlan> CreatePlanAsync(MigrationRequest request, CancellationToken cancellationToken,
         string? expectedSourceBinding = null, string? expectedDestinationBinding = null)
     {

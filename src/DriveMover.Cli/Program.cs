@@ -4,11 +4,19 @@ using DriveMover.Engines.Native;
 using DriveMover.Infrastructure;
 using DriveMover.Engines.Rclone;
 using System.Text.Json;
+using DriveMover.Cli;
 
 if (args is ["--worker"] or ["--worker", "--state-dir", _])
 {
     await new WorkerHost(new AppRuntime(args.Length == 3 ? args[2] : null, workerProcess: true)).RunAsync();
     return 0;
+}
+
+if (args.Length > 0 && args[0] == "mcp")
+{
+    using var cancellation = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+    return await AgentMcpCommands.RunAsync(args[1..], cancellation.Token);
 }
 
 var json = args.Contains("--json");
@@ -229,6 +237,7 @@ DriveMover CLI — local and direct cloud migration
   start <reviewed-plan.json> | pause <job-id> | resume <job-id> | stop <job-id> --yes
   verify <job-id> | report <job-id> <path> --format json|csv | diagnostics <path>
   settings show | settings set <settings.json> | worker stop
+  mcp help | mcp profiles | mcp config <profile-id> codex|claude
   plan <source> <existing-destination-folder> [options]
   copy <source> <existing-destination-folder> [buffer-MiB] [options]
 
