@@ -72,6 +72,7 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public bool CanResume => Status is "Paused" or "Blocked" or "Stopped" or "Failed" or "Unverified";
     public bool CanStop => CanPause || Status is "Pausing" or "Paused" or "Blocked";
     public bool CanAct => Status is not ("Pausing" or "Stopping");
+    public bool HasTransferAction => CanPause || CanResume || !CanAct;
     public string Action => Status is "Pausing" or "Stopping" ? Status + "…" :
         CanPause ? "Pause" : CanResume ? (VerifyOnly ? "Retry copy" :
             Status == "Stopped" || Status == "Failed" || Status == "Unverified" ? "Retry" : "Resume") : "Details";
@@ -146,6 +147,7 @@ public sealed class MainViewModel : Bindable
                 DefaultMemoryBudgetMiB = saved.MemoryBudgetMiB; DefaultEngine = saved.Engine;
                 DefaultZeroCopies = saved.ZeroLocalFileCopies; DefaultBandwidth = saved.BandwidthLimitMiB;
                 DefaultApiRate = saved.ApiRequestsPerSecond; _easyMode = saved.EasyMode;
+                NeedsModeChoice = !saved.ModeSelected;
             }
             catch (IOException ex) { Notice = ex.Message; }
         }
@@ -193,8 +195,20 @@ public sealed class MainViewModel : Bindable
     public EnginePreference DefaultEngine { get; set; } = EnginePreference.Automatic;
     public int DefaultBandwidth { get; set; }
     public int DefaultApiRate { get; set; }
-    private bool _easyMode;
-    public bool EasyMode { get => _easyMode; set { _easyMode = value; Notify(string.Empty); } }
+    private bool _easyMode = true;
+    public bool NeedsModeChoice { get; private set; }
+    public bool EasyMode => _easyMode;
+    public bool ProMode => !_easyMode;
+    public void SelectMode(bool easy)
+    {
+        if (!Preview)
+        {
+            try { Runtime.Settings.SelectMode(easy); NeedsModeChoice = false; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { Notice = ex.Message; }
+        }
+        _easyMode = easy;
+        Notify(string.Empty);
+    }
     public bool ShowProDashboard => ShowDashboard && !EasyMode;
     public bool ShowEasyDashboard => ShowDashboard && EasyMode;
     public string StateLocation => _runtime?.Root ?? "Local application state";
@@ -206,7 +220,7 @@ public sealed class MainViewModel : Bindable
         try
         {
             Runtime.Settings.Save(new(DefaultEngine, DefaultBufferMiB, DefaultParallelTransfers, DefaultMemoryBudgetMiB,
-                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode));
+                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice));
             Notice = "Transfer preferences saved.";
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { Notice = ex.Message; }
@@ -219,8 +233,25 @@ public sealed class MainViewModel : Bindable
     public string ActivityCaption { get; private set; } = "No transfer samples yet.";
     public string CurrentMetrics => _current?.Metrics ?? "Awaiting a migration";
     public string CurrentRetryTime => _current?.RetryTime ?? "";
+    public bool HasCurrentJob => _current is not null;
+    public string CurrentError => _current?.Error ?? "";
+    public bool HasCurrentError => !string.IsNullOrWhiteSpace(CurrentError);
+    public bool HasCurrentRetry => !string.IsNullOrWhiteSpace(CurrentRetryTime);
+    public string CurrentDestinationPath => _current?.Request.DestinationPath ?? "";
+    public bool CanOpenDestination => _current is { Status: "Verified" } job && !RemoteLocation.IsRemote(job.Request.DestinationPath);
+    public string CurrentVerification => _current switch
+    {
+        { Status: "Verified", Result.ProviderVerified: true } => "Verified with matching cloud-provider checksums.",
+        { Status: "Verified" } => "Filesystem verification complete. Confirm cloud synchronization separately for mounted drives.",
+        { Status: "Unverified" } => "Some files could not be verified. Open details to see the issues and retry.",
+        { Status: "Paused" or "Stopped" } => "Completed destination files are preserved. Resume or retry when ready.",
+        { Status: "Blocked" } => "Check account access, provider limits or available storage, then retry.",
+        { Status: "Failed" } => "The transfer needs attention. Open details and review the error.",
+        _ => "Original files are preserved. Files will be verified after transfer."
+    };
     public bool CurrentCanStop => _current?.CanStop == true;
     public bool CurrentCanAct => _current?.CanAct != false;
+    public bool CurrentHasTransferAction => _current?.HasTransferAction != false;
     public int[] BufferChoices { get; } = [16, 32, 64, 128, 256];
     public int[] ParallelChoices { get; } = [1, 2, 4, 8, 16];
     public int[] BudgetChoices { get; } = [64, 128, 256, 512, 1024, 2048, 4096];
@@ -251,7 +282,11 @@ public sealed class MainViewModel : Bindable
     public string ProgressAmount => _current?.Amount ?? "0 B / 0 B";
     public double ProgressPercent => _current?.Progress.Percent ?? 0;
     public string ProgressLabel => _current?.Percent ?? "0.0%";
-    public string TransferEstimate => _current is null ? "Select a source and destination to start" : $"{_current.Speed} · {_current.Estimate}";
+    public string TransferEstimate => _current is null ? "Select a source and destination to start" :
+        _current.Status == "Verified" ? "Verification complete" :
+        _current.Status == "Scanning" ? "Checking files…" :
+        _current.Status == "Verifying" ? "Verifying destination…" :
+        _current.BytesPerSecond > 0 ? $"{_current.Speed} · {_current.Estimate}" : "Speed and time estimate unavailable";
     public string FileCount => _current?.FileCount ?? "0 / 0 files";
     public string EngineSummary => _current is null ? "Automatic engine · 64 MiB buffer" : $"{_current.Engine} · {_current.Request.BufferMiB} MiB buffer";
     public string ZeroSummary => _current?.Request.ZeroLocalFileCopies == true ? "Zero Local File Copies: ON" : "Zero Local File Copies: OFF";
@@ -384,7 +419,7 @@ public sealed class MainViewModel : Bindable
         try
         {
             var reviewed = await Runtime.Worker.GetPlanAsync(job.Id);
-            job.ReviewedPlanSummary = $"Reviewed selection: {reviewed.Files.Count:N0} files · {JobViewModel.FormatBytes(reviewed.TotalBytes)} · {reviewed.IdenticalFiles:N0} already identical";
+            job.ReviewedPlanSummary = $"Reviewed selection: {reviewed.Files.Count:N0} files · {JobViewModel.FormatBytes(reviewed.TotalBytes)} · {reviewed.IdenticalFiles:N0} already identical · {reviewed.SkippedEntries:N0} skipped";
             job.VerificationIssues = job.Result is { IssueCount: > 0 }
                 ? (await Runtime.Worker.GetVerificationPageAsync(job.Id)).Issues : [];
         }

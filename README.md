@@ -17,6 +17,8 @@ The native engine operates on visible filesystem paths. Provider clients may cac
 
 ## Run locally
 
+For self-contained Windows installers and portable packages, see [Windows release and installation](docs/release.md).
+
 Requirements: .NET 10 SDK and a supported desktop operating system.
 
 ```bash

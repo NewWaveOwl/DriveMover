@@ -1,0 +1,6 @@
+Avalonia | https://github.com/AvaloniaUI/Avalonia/blob/544998eebf83ef4682b3201b40118a5554f9a69d/licence.md
+Avalonia.BuildServices | https://github.com/AvaloniaUI/Avalonia.BuildServices/blob/685c3525eec51a4e96903c1b163b5a0c6aaf2709/LICENSE
+MicroCom | https://github.com/kekekeks/MicroCom/blob/cd2fa3c89525fbe7b46bd13f9ec8c77bd829e815/LICENSE
+Microsoft.Data.Sqlite | https://github.com/dotnet/dotnet/blob/70751fcf866e05a69b085a8d9e233b5da81aef80/LICENSE.TXT
+SQLitePCLRaw | https://github.com/ericsink/SQLitePCL.raw/blob/ed046114d5a30534e13294d94d78eb73de896ad4/LICENSE.TXT
+Tmds.DBus | https://github.com/tmds/Tmds.DBus/blob/b4a7fed0b878f74cb54f7cca84d2889af4e596ba/COPYING

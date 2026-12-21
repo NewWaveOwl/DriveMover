@@ -6,7 +6,7 @@ namespace DriveMover.Infrastructure;
 
 public sealed record AppSettings(EnginePreference Engine = EnginePreference.Automatic, int BufferMiB = 64,
     int ParallelTransfers = 1, int MemoryBudgetMiB = 256, bool ZeroLocalFileCopies = false,
-    int BandwidthLimitMiB = 0, int ApiRequestsPerSecond = 0, bool EasyMode = false)
+    int BandwidthLimitMiB = 0, int ApiRequestsPerSecond = 0, bool EasyMode = true, bool ModeSelected = false)
 {
     public void Validate()
     {
@@ -27,12 +27,22 @@ public sealed class SettingsStore(string root)
         if (!File.Exists(_path)) return new();
         try
         {
-            var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_path)) ?? throw new IOException("Empty settings.");
+            var json = File.ReadAllText(_path);
+            var settings = JsonSerializer.Deserialize<AppSettings>(json) ?? throw new IOException("Empty settings.");
+            using var document = JsonDocument.Parse(json);
+            // Earlier builds stored EasyMode without a separate first-launch marker.
+            if (!document.RootElement.TryGetProperty(nameof(AppSettings.ModeSelected), out _) &&
+                document.RootElement.TryGetProperty(nameof(AppSettings.EasyMode), out _))
+                settings = settings with { ModeSelected = true };
             settings.Validate();
             return settings;
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException)
         { throw new IOException("Settings could not be read. Review or reset saved preferences.", ex); }
+    }
+    public void SelectMode(bool easy)
+    {
+        Save(Load() with { EasyMode = easy, ModeSelected = true });
     }
     public void Save(AppSettings settings)
     {

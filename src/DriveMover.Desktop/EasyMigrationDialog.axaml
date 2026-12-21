@@ -1,0 +1,74 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="DriveMover.Desktop.EasyMigrationDialog"
+        Title="New migration · Easy" Width="760" Height="680" MinWidth="600" MinHeight="520"
+        WindowStartupLocation="CenterOwner">
+  <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="28" RowSpacing="18">
+    <StackPanel Spacing="8">
+      <TextBlock x:Name="StepCaption" Foreground="{StaticResource PurpleBrush}" FontSize="13"/>
+      <TextBlock x:Name="StepTitle" FontSize="29" TextWrapping="Wrap" />
+      <ProgressBar x:Name="StepProgress" Classes="migration" Minimum="0" Maximum="4" />
+    </StackPanel>
+    <Border Grid.Row="1" Classes="card" Padding="22">
+      <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="18">
+          <StackPanel x:Name="SourceStep" Spacing="12">
+            <TextBlock Text="Where are the files you want to copy?" FontSize="17" TextWrapping="Wrap"/>
+            <ComboBox x:Name="SourceEndpoint" PlaceholderText="Choose a detected drive or cloud account" HorizontalAlignment="Stretch">
+              <ComboBox.ItemTemplate><DataTemplate><StackPanel Spacing="4"><TextBlock Text="{Binding Name}"/><TextBlock Classes="caption" Text="{Binding Path}"/></StackPanel></DataTemplate></ComboBox.ItemTemplate>
+            </ComboBox>
+            <TextBlock Classes="caption" Text="Choose a local folder, or append a folder name to the selected cloud connection." TextWrapping="Wrap"/>
+            <TextBox x:Name="SourcePath" PlaceholderText="Source folder or rclone://connection/folder" AutomationProperties.Name="Source folder"/>
+            <WrapPanel Orientation="Horizontal">
+              <Button Classes="outline" Content="Browse folder" Click="BrowseSourceClick" Margin="0,0,8,8"/>
+              <Button Classes="outline" Content="Connect cloud account" Click="ConnectClick" Margin="0,0,8,8"/>
+            </WrapPanel>
+          </StackPanel>
+          <StackPanel x:Name="DestinationStep" Spacing="12" IsVisible="False">
+            <TextBlock Text="Where should the copied files go?" FontSize="17" TextWrapping="Wrap"/>
+            <ComboBox x:Name="DestinationEndpoint" PlaceholderText="Choose a detected drive or cloud account" HorizontalAlignment="Stretch">
+              <ComboBox.ItemTemplate><DataTemplate><StackPanel Spacing="4"><TextBlock Text="{Binding Name}"/><TextBlock Classes="caption" Text="{Binding Path}"/></StackPanel></DataTemplate></ComboBox.ItemTemplate>
+            </ComboBox>
+            <TextBlock Classes="caption" Text="A cloud destination folder can be new. Select the exact folder that should receive the files." TextWrapping="Wrap"/>
+            <TextBox x:Name="DestinationPath" PlaceholderText="Destination folder or rclone://connection/folder" AutomationProperties.Name="Destination folder"/>
+            <WrapPanel Orientation="Horizontal">
+              <Button Classes="outline" Content="Browse folder" Click="BrowseDestinationClick" Margin="0,0,8,8"/>
+              <Button Classes="outline" Content="Connect cloud account" Click="ConnectClick" Margin="0,0,8,8"/>
+            </WrapPanel>
+          </StackPanel>
+          <StackPanel x:Name="SelectionStep" Spacing="14" IsVisible="False">
+            <TextBlock Text="Which files should we copy?" FontSize="17" />
+            <RadioButton x:Name="AllFiles" GroupName="selection" Content="Everything in the selected source" IsChecked="True"/>
+            <RadioButton x:Name="SelectedFolders" GroupName="selection" Content="Only selected folders or files"/>
+            <StackPanel x:Name="SelectionFields" Spacing="8" IsVisible="False">
+              <TextBox x:Name="SelectedPaths" AcceptsReturn="True" MinHeight="100" TextWrapping="Wrap"
+                       PlaceholderText="One source-relative folder or filename per line" AutomationProperties.Name="Selected relative paths"/>
+              <Button x:Name="AddLocalFolder" Classes="outline" Content="Add a source subfolder" Click="AddFolderClick"/>
+              <TextBlock Classes="caption" Text="For cloud paths use relative names such as Documents/Work." TextWrapping="Wrap"/>
+            </StackPanel>
+            <Border Classes="card" Background="{StaticResource SidebarBrush}" Padding="14">
+              <StackPanel Spacing="7">
+                <CheckBox x:Name="ZeroCopies" Content="Zero Local File Copies"/>
+                <TextBlock Classes="caption" Text="Direct cloud routes stream through bounded memory. Mounted folders may use the provider's disk cache." TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
+            <TextBlock Text="Copy and verify · Preserve originals · Stop on conflicting files" Classes="muted" TextWrapping="Wrap"/>
+          </StackPanel>
+          <StackPanel x:Name="ReviewStep" Spacing="12" IsVisible="False">
+            <TextBlock x:Name="ReviewRoute" FontSize="16" TextWrapping="Wrap"/>
+            <TextBlock x:Name="ReviewSummary" TextWrapping="Wrap"/>
+            <TextBlock x:Name="ReviewIssues" Classes="caption" TextWrapping="Wrap"/>
+            <ListBox x:Name="ReviewEntries" MaxHeight="210" ScrollViewer.HorizontalScrollBarVisibility="Auto" FontSize="12"/>
+            <Button x:Name="ReviewAgain" Classes="outline" Content="Review again" Click="ReviewAgainClick"/>
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+    </Border>
+    <TextBlock Grid.Row="2" x:Name="ErrorText" Foreground="{StaticResource WarningTextBrush}" TextWrapping="Wrap"/>
+    <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+      <Button Classes="outline" Content="Cancel" Click="CancelClick"/>
+      <Button Grid.Column="2" x:Name="BackButton" Classes="outline" Content="Back" Click="BackClick"/>
+      <Button Grid.Column="3" x:Name="NextButton" Classes="primary" Content="Next" Click="NextClick" MinWidth="130"/>
+    </Grid>
+  </Grid>
+</Window>
