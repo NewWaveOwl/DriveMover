@@ -50,7 +50,8 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public MigrationRequest Request { get; } = request;
     public string SourceName { get; } = sourceName;
     public string DestinationName { get; } = destinationName;
-    public string MigrationName => $"{SourceName} → {DestinationName}";
+    public string? AgentName { get; set; }
+    public string MigrationName => $"{SourceName} → {DestinationName}" + (AgentName is null ? "" : $" · Agent: {AgentName}");
     public string Engine => Request.Engine == EnginePreference.Automatic ? (RemoteLocation.IsRemote(Request.SourcePath) ? "Rclone" : "Native") : Request.Engine.ToString();
     public VerificationSummary? Result { get; set; }
     public IReadOnlyList<PlanIssue> VerificationIssues { get; set; } = [];
@@ -456,6 +457,7 @@ public sealed class MainViewModel : Bindable
             if (append) Jobs.Add(job); else Jobs.Insert(0, job);
         }
         job.Result = snapshot.Result;
+        job.AgentName = snapshot.AgentName;
         job.VerifyOnly = snapshot.VerifyOnly;
         job.Telemetry = snapshot.Telemetry;
         job.Update(snapshot.Progress, snapshot.Telemetry?.BytesPerSecond ?? 0, snapshot.State, snapshot.Error);
