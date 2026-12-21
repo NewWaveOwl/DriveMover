@@ -46,7 +46,7 @@ All tool names have the prefix `drivemover_v1_`. Responses are typed JSON with `
 | Tool | Purpose |
 | --- | --- |
 | `discover` | List the profile's granted roots and permissions. |
-| `plan` | Prepare a copy plan for exact source and destination, optional relative selection, strict zero-local-copy mode and optional bandwidth/API limits. |
+| `plan` | Prepare a copy plan for exact source and destination, optional relative selection, strict zero-local-copy mode and optional bandwidth/API and resource limits. |
 | `submit` | Enqueue an approved plan ID. Repeated submissions return the same durable job ID. |
 | `jobs` | Page the profile's authorized job summaries using `nextCursor`. |
 | `status` | Read job state, progress, throughput and retry information. |
@@ -56,6 +56,8 @@ All tool names have the prefix `drivemover_v1_`. Responses are typed JSON with `
 | `cancel` | Stop an authorized job with explicit confirmation. |
 
 For direct cloud routes, `zeroLocalFileCopies` defaults to `true`. The strict route requires two supported direct provider endpoints and uses the existing bounded-memory streaming and verified publication engine. Filesystem copies require explicitly choosing `false` and separate source/destination grants. Cloud-mounted filesystem behavior is controlled by its provider client.
+
+The optional `bufferMiB` (1–256), `parallelTransfers` (1–16) and `memoryBudgetMiB` (up to 4096) parameters default to 8, 2 and 64. Direct cloud transfers use the reviewed buffer as their upload chunk size. Effective parallelism is limited by the RAM budget divided by the buffer size. The plan response and review dialog show these settings. A new reviewed plan is required to change an existing migration's settings.
 
 ## Data and permissions
 

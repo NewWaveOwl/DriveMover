@@ -195,7 +195,10 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         foreach (var folder in fresh.DestinationDirectories.OrderBy(path => path.Length))
             await publisher.EnsureDirectoryAsync(targetConnection, RemoteLocation.Parse(folder), plan.DestinationAccountBinding, cancellationToken);
 
-        var chunk = fresh.Request.BufferMiB >= 8 ? 8 : fresh.Request.BufferMiB >= 4 ? 4 : fresh.Request.BufferMiB >= 2 ? 2 : 1;
+        // CreatePlanAsync validates the requested buffer and limits the effective
+        // parallel count by the payload memory budget. Integer MiB also satisfies
+        // Google Drive's resumable-upload chunk alignment.
+        var chunk = fresh.Request.BufferMiB;
         var progressLock = new object();
         try
         {

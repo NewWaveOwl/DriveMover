@@ -47,6 +47,26 @@ public sealed class RcloneTests : IDisposable
     }
 
     [Fact]
+    public async Task DirectCloudHonorsReviewedBufferAndResourceLimits()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var request = Request with { BufferMiB = 64, ParallelTransfers = 4, MemoryBudgetMiB = 512 };
+        var plan = await engine.PlanAsync(request);
+        Assert.Equal(4, plan.EffectiveParallelTransfers);
+        Assert.True(plan.Request.ZeroLocalFileCopies);
+        var result = await engine.ExecutePlanAsync(plan);
+        Assert.True(result.ProviderVerified);
+        Assert.Equal(64, runner.LastChunkMiB);
+        Assert.Single(runner.Published);
+
+        var constrained = await engine.PlanAsync(request with { BufferMiB = 256, ParallelTransfers = 16 });
+        Assert.Equal(2, constrained.EffectiveParallelTransfers);
+        Assert.Throws<ArgumentOutOfRangeException>(() => MigrationRouter.ValidateResources(request with { BufferMiB = 257 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MigrationRouter.ValidateResources(request with { MemoryBudgetMiB = 32 }));
+    }
+
+    [Fact]
     public async Task ReportsHashMismatchAndNeverReplacesExistingFile()
     {
         var runner = new FakeRunner { WrongCopiedHash = true };
@@ -461,6 +481,7 @@ public sealed class RcloneTests : IDisposable
         public List<FakeEntry> Destination { get; } = [File("same.txt", "samehash"), File("extra.txt", "extra")];
         public List<string[]> Commands { get; } = [];
         public List<PlannedFile> Published { get; } = [];
+        public int LastChunkMiB { get; private set; }
         public int PublicationAttempts { get; private set; }
         public bool WrongCopiedHash { get; init; }
         public bool DuplicateAfterPublication { get; init; }
@@ -525,6 +546,7 @@ public sealed class RcloneTests : IDisposable
         {
             Assert.Equal(AccountBinding, expectedBinding);
             Assert.Equal(SourceBinding, expectedSourceBinding);
+            LastChunkMiB = chunkMiB;
             token.ThrowIfCancellationRequested();
             PublicationStarted.TrySetResult();
             if (BlockPublication) await Task.Delay(Timeout.InfiniteTimeSpan, token);

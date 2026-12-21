@@ -180,12 +180,17 @@ public sealed class CloudPublicationTests : IDisposable
         Assert.Equal(3, handler.Requests.Count);
     }
 
-    [Fact]
-    public async Task GoogleResumablePublicationStreamsBoundedChunksAndRequiresAcknowledgment()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(64)]
+    public async Task GoogleResumablePublicationStreamsBoundedChunksAndRequiresAcknowledgment(int chunkMiB)
     {
-        var bytes = Enumerable.Repeat((byte)17, 1024 * 1024 + 15).ToArray();
+        var chunkSize = chunkMiB * 1024 * 1024;
+        var bytes = new byte[chunkSize + 15];
+        Array.Fill(bytes, (byte)17);
         var reader = new SyntheticReader(bytes);
         var uploaded = 0;
+        var chunks = new List<int>();
         var handler = new Handler(async (request, token) =>
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds"))
@@ -199,7 +204,8 @@ public sealed class CloudPublicationTests : IDisposable
                 return initialized;
             }
             var chunk = await request.Content!.ReadAsByteArrayAsync(token);
-            Assert.InRange(chunk.Length, 1, 1024 * 1024);
+            Assert.InRange(chunk.Length, 1, chunkSize);
+            chunks.Add(chunk.Length);
             Assert.Equal(new ContentRangeHeaderValue(uploaded, uploaded + chunk.Length - 1, bytes.Length), request.Content.Headers.ContentRange);
             uploaded += chunk.Length;
             if (uploaded == bytes.Length) return Json("""{"id":"new-id"}""");
@@ -207,9 +213,10 @@ public sealed class CloudPublicationTests : IDisposable
             Assert.True(incomplete.Headers.TryAddWithoutValidation("Range", $"bytes=0-{uploaded - 1}"));
             return incomplete;
         });
-        await Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"), Planned("google") with { Length = bytes.Length }, 1,
+        await Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"), Planned("google") with { Length = bytes.Length }, chunkMiB,
             _ => { }, () => { }, CancellationToken.None);
         Assert.Equal(bytes.Length, uploaded);
+        Assert.Equal(new[] { chunkSize, 15 }, chunks);
     }
 
     private static Dictionary<string, string> ParseQuery(Uri uri) => uri.Query.TrimStart('?')

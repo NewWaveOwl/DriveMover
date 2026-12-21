@@ -23,7 +23,7 @@ public partial class MigrationDialog : Window
         InitializeComponent();
         EngineBox.ItemsSource = Enum.GetValues<EnginePreference>();
         EngineBox.SelectedItem = defaults?.Engine ?? EnginePreference.Automatic;
-        BufferBox.ItemsSource = new[] { 16, 32, 64, 128, 256 };
+        BufferBox.ItemsSource = new[] { 1, 2, 4, 8, 16, 32, 64, 128, 256 };
         BufferBox.SelectedItem = defaults?.BufferMiB ?? 64;
         ParallelBox.ItemsSource = new[] { 1, 2, 4, 8, 16 };
         ParallelBox.SelectedItem = defaults?.ParallelTransfers ?? 1;

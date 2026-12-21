@@ -377,7 +377,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
 
         await sourceReader.ReadFileAsync(source, async (stream, ct) =>
         {
-            var buffer = new byte[chunkMiB * 1024 * 1024];
+            var buffer = new byte[(int)Math.Min(file.Length, chunkMiB * 1024 * 1024L)];
             long offset = 0;
             while (offset < file.Length)
             {
@@ -590,7 +590,7 @@ public sealed class CloudPublisher(IRcloneRunner runner, CloudConnections connec
 
         protected override async Task SerializeToStreamAsync(Stream destination, TransportContext? context, CancellationToken token)
         {
-            var buffer = new byte[bufferSize];
+            var buffer = new byte[(int)Math.Min(length, bufferSize)];
             long sent = 0;
             if (length == 0) await RequireEofAsync(source, token);
             while (sent < length)

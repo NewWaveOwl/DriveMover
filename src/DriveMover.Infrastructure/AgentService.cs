@@ -6,7 +6,8 @@ namespace DriveMover.Infrastructure;
 
 public sealed record AgentScopeInfo(string Path, bool Read, bool Write, string Route);
 public sealed record AgentPlanInfo(Guid PlanId, string Digest, string Source, string Destination, int Files, long Bytes,
-    int Conflicts, int BlockingIssues, bool ZeroLocalFileCopies, DateTimeOffset ExpiresAt, string Status);
+    int Conflicts, int BlockingIssues, bool ZeroLocalFileCopies, DateTimeOffset ExpiresAt, string Status,
+    int BufferMiB = 8, int ParallelTransfers = 2, int MemoryBudgetMiB = 64, int EffectiveParallelTransfers = 2);
 public sealed record AgentJobInfo(Guid JobId, string State, string Phase, long TotalBytes, long SentBytes, long VerifiedBytes,
     int TotalFiles, int VerifiedFiles, double BytesPerSecond, double? EtaSeconds, int RetryCount, int VerificationIssues,
     bool? ProviderVerified, string? Error, string? RecoveryWarning = null);
@@ -24,13 +25,19 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
             RemoteLocation.IsRemote(scope.Path) ? "Direct cloud" : "Filesystem")).ToArray());
 
     public async Task<AgentPlanInfo> PlanAsync(string source, string destination, bool zeroLocalFileCopies,
-        string[]? selectedPaths, int bandwidthLimitMiB, int apiRequestsPerSecond, CancellationToken token)
+        string[]? selectedPaths, int bandwidthLimitMiB, int apiRequestsPerSecond, CancellationToken token,
+        int bufferMiB = 8, int parallelTransfers = 2, int memoryBudgetMiB = 64)
     {
         try
         {
             var profile = runtime.Agents.RequireEnabled(profileId);
             var request = EasyMigrationSetup.Create(AgentPermissions.Normalize(source), AgentPermissions.Normalize(destination),
-                zeroLocalFileCopies, selectedPaths, bandwidthLimitMiB, apiRequestsPerSecond);
+                zeroLocalFileCopies, selectedPaths, bandwidthLimitMiB, apiRequestsPerSecond) with
+            {
+                BufferMiB = bufferMiB,
+                ParallelTransfers = parallelTransfers,
+                MemoryBudgetMiB = memoryBudgetMiB
+            };
             var sourceScope = AgentPermissions.RequireScope(profile, request.SourcePath, false);
             var targetScope = AgentPermissions.RequireScope(profile, request.DestinationPath, true);
             var engine = runtime.Router.Select(request);
@@ -48,7 +55,8 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
             var header = runtime.Agents.SavePlan(profile, plan);
             return new(header.Id, header.Digest, header.Source, header.Destination, header.Files, header.Bytes,
                 header.Conflicts, header.BlockingIssues, header.ZeroLocalFileCopies, header.ExpiresAt,
-                plan.CanStart ? "approval_required" : "blocked");
+                plan.CanStart ? "approval_required" : "blocked", plan.Request.BufferMiB, plan.Request.ParallelTransfers,
+                plan.Request.MemoryBudgetMiB, plan.EffectiveParallelTransfers);
         }
         catch (Exception ex) when (ex is AgentAccessException or ArgumentException or IOException or NotSupportedException or
             HttpRequestException or TimeoutException or UnauthorizedAccessException)

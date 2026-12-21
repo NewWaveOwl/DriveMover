@@ -258,7 +258,7 @@ public sealed class MainViewModel : Bindable
     public bool CurrentCanStop => _current?.CanStop == true;
     public bool CurrentCanAct => _current?.CanAct != false;
     public bool CurrentHasTransferAction => _current?.HasTransferAction != false;
-    public int[] BufferChoices { get; } = [16, 32, 64, 128, 256];
+    public int[] BufferChoices { get; } = [1, 2, 4, 8, 16, 32, 64, 128, 256];
     public int[] ParallelChoices { get; } = [1, 2, 4, 8, 16];
     public int[] BudgetChoices { get; } = [64, 128, 256, 512, 1024, 2048, 4096];
     public EnginePreference[] EngineChoices { get; } = Enum.GetValues<EnginePreference>();
