@@ -243,6 +243,10 @@ public sealed class WorkerTests : IDisposable
             db.Open();
             using var command = db.CreateCommand();
             command.CommandText = """
+                DROP INDEX jobs_agent;
+                ALTER TABLE jobs DROP COLUMN agent_profile;
+                ALTER TABLE jobs DROP COLUMN agent_revision;
+                ALTER TABLE jobs DROP COLUMN agent_name;
                 ALTER TABLE jobs DROP COLUMN last_copy_bytes;
                 PRAGMA user_version=3;
                 """;
