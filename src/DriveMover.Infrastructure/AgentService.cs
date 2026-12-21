@@ -11,7 +11,8 @@ public sealed record AgentPlanInfo(Guid PlanId, string Digest, string Source, st
 public sealed record AgentJobInfo(Guid JobId, string State, string Phase, long TotalBytes, long SentBytes, long VerifiedBytes,
     int TotalFiles, int VerifiedFiles, double BytesPerSecond, double? EtaSeconds, int RetryCount, int VerificationIssues,
     bool? ProviderVerified, string? Error, string? RecoveryWarning = null,
-    string? InspectionStage = null, int? InspectedEntries = null, int? InspectionTotal = null);
+    string? InspectionStage = null, int? InspectedEntries = null, int? InspectionTotal = null,
+    int? InspectionEstimatedTotal = null, double? InspectionEntriesPerSecond = null, double? InspectionEtaSeconds = null);
 public sealed record AgentJobsPage(IReadOnlyList<AgentJobInfo> Jobs, long? NextCursor, string? RecoveryWarning = null);
 public sealed record AgentVerificationReport(Guid JobId, string State, int ReviewedFiles, long ReviewedBytes,
     int VerifiedFiles, long VerifiedBytes, int Issues, bool? ProviderVerified, string? Error, string? RecoveryWarning = null);
@@ -99,7 +100,8 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
         job.Progress.VerifiedBytes ?? job.Result?.BytesVerified ?? 0, job.Progress.TotalFiles, job.Progress.VerifiedFiles,
         job.Telemetry?.BytesPerSecond ?? 0, job.Telemetry?.EtaSeconds, job.Telemetry?.RetryCount ?? 0,
         job.Result?.IssueCount ?? 0, job.Result?.ProviderVerified, SafeError(job), job.RecoveryWarning,
-        job.Progress.Inspection?.Stage.ToString(), job.Progress.Inspection?.Processed, job.Progress.Inspection?.Total);
+        job.Progress.Inspection?.Stage.ToString(), job.Progress.Inspection?.Processed, job.Progress.Inspection?.Total,
+        job.Progress.Inspection?.EstimatedTotal, job.Telemetry?.InspectionEntriesPerSecond, job.Telemetry?.InspectionEtaSeconds);
 
     private static string? SafeError(JobSummary job) => job.Error is null ? null : job.State switch
     {

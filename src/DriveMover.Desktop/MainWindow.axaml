@@ -98,6 +98,7 @@
                   <TextBlock Text="{Binding FileCount}" />
                   <TextBlock Grid.Column="1" Classes="caption" Text="{Binding TransferEstimate}"/>
                 </Grid>
+                <TextBlock Classes="caption" IsVisible="{Binding InspectionTimingVisible}" Text="{Binding InspectionTimingText}" TextWrapping="Wrap"/>
                 <TextBlock Classes="caption" Text="{Binding CurrentMetrics}" TextWrapping="Wrap"/>
                 <Border Background="{StaticResource SubtleBrush}" Padding="14" CornerRadius="8">
                   <StackPanel Spacing="7">
@@ -136,6 +137,7 @@
                             <TextBlock Classes="caption" Text="{Binding ProgressCount}"/>
                             <TextBlock Grid.Column="1" Classes="caption" Text="{Binding Amount}"/>
                           </Grid>
+                          <TextBlock Classes="caption" IsVisible="{Binding InspectionTimingVisible}" Text="{Binding InspectionTimingText}" TextWrapping="Wrap"/>
                           <WrapPanel Orientation="Horizontal">
                             <Button Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" IsVisible="{Binding HasTransferAction}" IsEnabled="{Binding CanAct}"/>
                             <Button Classes="link" Content="Stop" Tag="{Binding}" Click="JobStopClick" IsVisible="{Binding CanStop}"/>
@@ -233,6 +235,7 @@
                     <TextBlock Classes="caption" Text="{Binding TransferEstimate}" TextTrimming="CharacterEllipsis" />
                     <TextBlock Grid.Column="1" Classes="caption" Text="{Binding FileCount}" />
                   </Grid>
+                  <TextBlock Classes="caption" IsVisible="{Binding InspectionTimingVisible}" Text="{Binding InspectionTimingText}" TextWrapping="Wrap"/>
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                     <StackPanel Spacing="4" VerticalAlignment="Center">
                       <TextBlock Text="{Binding EngineSummary}" FontSize="12" TextTrimming="CharacterEllipsis" />

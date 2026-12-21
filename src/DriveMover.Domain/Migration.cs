@@ -55,18 +55,30 @@ public sealed record MigrationPlan(
     int EffectiveParallelTransfers,
     string? ConnectionRevision = null,
     string? DestinationAccountBinding = null,
-    string? SourceAccountBinding = null)
+    string? SourceAccountBinding = null,
+    int? SourceListingEntries = null,
+    int? DestinationListingEntries = null,
+    int? ProjectedDestinationListingEntries = null)
 {
     public long TotalBytes => Files.Sum(file => file.Length);
     public long TransferBytes => Files.Where(file => file.Disposition != FileDisposition.Identical).Sum(file => file.Length);
     public int IdenticalFiles => Files.Count(file => file.Disposition == FileDisposition.Identical);
     public int Conflicts => Files.Count(file => file.Disposition == FileDisposition.Conflict);
     public bool CanStart => Issues.All(issue => !issue.IsBlocking) && Conflicts == 0;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int ReviewedSourceEntries => SourceListingEntries ?? Files.Count + DestinationDirectories.Count + SkippedEntries;
 }
 
 public enum MigrationInspectionStage { ListingSource, ListingDestination, CheckingEntries, PreparingFolders, VerifyingFiles, VerifyingFolders }
 
-public sealed record MigrationInspectionProgress(MigrationInspectionStage Stage, int Processed, int? Total = null);
+public sealed record MigrationInspectionProgress(MigrationInspectionStage Stage, int Processed, int? Total = null,
+    int? EstimatedTotal = null)
+{
+    // A listing can grow after review. Once the prior count is reached, the
+    // remaining total is unknown until the current provider listing finishes.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? DisplayTotal => Total ?? (EstimatedTotal > Processed ? EstimatedTotal : null);
+}
 
 public sealed record MigrationProgress(
     MigrationPhase Phase,

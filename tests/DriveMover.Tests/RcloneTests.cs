@@ -72,13 +72,16 @@ public sealed class RcloneTests : IDisposable
         var runner = new FakeRunner();
         var engine = Engine(runner);
         var plan = await engine.PlanAsync(Request);
+        Assert.Equal(3, plan.SourceListingEntries);
+        Assert.Equal(2, plan.DestinationListingEntries);
+        Assert.Equal(4, plan.ProjectedDestinationListingEntries);
         var samples = new List<MigrationProgress>();
         var result = await engine.ExecutePlanAsync(plan, new InlineProgress(samples.Add));
         Assert.True(result.ProviderVerified);
         Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Scanning &&
-            sample.Inspection is { Stage: MigrationInspectionStage.ListingSource, Processed: 3, Total: null } && sample.TransferredBytes == 0);
+            sample.Inspection is { Stage: MigrationInspectionStage.ListingSource, Processed: 3, Total: null, EstimatedTotal: 3 } && sample.TransferredBytes == 0);
         Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Scanning &&
-            sample.Inspection is { Stage: MigrationInspectionStage.ListingDestination, Processed: 2, Total: null });
+            sample.Inspection is { Stage: MigrationInspectionStage.ListingDestination, Processed: 2, Total: null, EstimatedTotal: 2 });
         Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.CheckingEntries, Processed: 3, Total: 3 });
         Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.PreparingFolders, Processed: 2, Total: 2 });
         Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Copying && sample.Inspection is null);

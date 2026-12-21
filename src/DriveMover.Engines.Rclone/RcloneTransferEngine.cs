@@ -103,6 +103,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var directories = new List<string>();
         var issues = new List<PlanIssue>();
         var skipped = 0;
+        var missingDirectories = 0;
         if (!CloudPublisher.CanPublishPath(destination.Folder))
             issues.Add(new(destination.ToString(), "Destination path uses provider-specific filename encoding that cannot be published safely."));
         var compared = 0;
@@ -120,6 +121,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                 if (!CloudPublisher.CanPublishPath(entry.Path))
                     issues.Add(new(entry.Path, "Provider-specific folder name encoding requires a separate migration."));
                 if (existing is { IsDir: false }) issues.Add(new(entry.Path, "A destination file conflicts with a source folder."));
+                if (existing is null) missingDirectories++;
                 directories.Add(destination.Child(entry.Path).ToString());
                 continue;
             }
@@ -163,7 +165,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         await RequireAccountBindingAsync(from, sourceRead.AccountBinding, cancellationToken);
         await RequireAccountBindingAsync(to, destinationRead.AccountBinding, cancellationToken);
         return new(request with { SourcePath = source.ToString(), DestinationPath = destination.ToString(), Engine = Kind },
-            files, directories, issues, skipped, capacity, parallel, connections.Revision(), destinationRead.AccountBinding, sourceRead.AccountBinding);
+            files, directories, issues, skipped, capacity, parallel, connections.Revision(), destinationRead.AccountBinding, sourceRead.AccountBinding,
+            sourceEntries.Count, destinationEntries.Count, destinationEntries.Count + missingDirectories + files.Count(file => file.Disposition == FileDisposition.Copy));
     }
 
     public async Task<MigrationResult> CopyAsync(MigrationRequest request, IProgress<MigrationProgress>? progress = null,
@@ -182,7 +185,15 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new IOException("The reviewed plan must bind both cloud accounts. Review a new migration plan.");
         if (plan.ConnectionRevision != connections.Revision()) throw new IOException("Cloud connections changed since review. Review a new migration plan.");
         var fresh = await CreatePlanAsync(plan.Request, cancellationToken, plan.SourceAccountBinding, plan.DestinationAccountBinding,
-            inspection => progress?.Report(new(MigrationPhase.Scanning, total, 0, plan.Files.Count, 0, Inspection: inspection)));
+            inspection => progress?.Report(new(MigrationPhase.Scanning, total, 0, plan.Files.Count, 0, Inspection: inspection with
+            {
+                EstimatedTotal = inspection.Stage switch
+                {
+                    MigrationInspectionStage.ListingSource => plan.ReviewedSourceEntries,
+                    MigrationInspectionStage.ListingDestination => plan.DestinationListingEntries,
+                    _ => null
+                }
+            })));
         if (fresh.SourceAccountBinding != plan.SourceAccountBinding || fresh.DestinationAccountBinding != plan.DestinationAccountBinding)
             throw new IOException("Source or destination account or root changed since review. Review a new migration plan.");
         if (!fresh.CanStart || !fresh.DestinationDirectories.SequenceEqual(plan.DestinationDirectories) ||
@@ -292,11 +303,12 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
             var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
             afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken,
-                count => Report(MigrationPhase.Verifying, 0, inspection: new(MigrationInspectionStage.ListingSource, count)));
+                count => Report(MigrationPhase.Verifying, 0, inspection: new(MigrationInspectionStage.ListingSource, count, EstimatedTotal: plan.ReviewedSourceEntries)));
             try
             {
                 afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken,
-                    count => Report(MigrationPhase.Verifying, 0, inspection: new(MigrationInspectionStage.ListingDestination, count)));
+                    count => Report(MigrationPhase.Verifying, 0, inspection: new(MigrationInspectionStage.ListingDestination, count,
+                        EstimatedTotal: plan.ProjectedDestinationListingEntries)));
             }
             catch (RcloneException ex) when (ex.Failure == RcloneFailure.Missing)
             {

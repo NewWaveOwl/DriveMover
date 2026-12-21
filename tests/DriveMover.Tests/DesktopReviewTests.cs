@@ -7,6 +7,47 @@ namespace DriveMover.Tests;
 public sealed class DesktopReviewTests
 {
     [Fact]
+    public void EstimatedListingProgressNeverClaimsCompletionAndShowsInspectionEta()
+    {
+        var viewModel = new MainViewModel(preview: true);
+        var job = viewModel.CurrentJob!;
+        var inspection = new MigrationInspectionProgress(MigrationInspectionStage.ListingSource, 250, EstimatedTotal: 1000);
+        var telemetry = new JobTelemetry(DateTimeOffset.UtcNow, 1, MigrationPhase.Scanning, 0, 0, 1000, 0, null, 0, null, 0, 0,
+            InspectionEntriesPerSecond: 10, InspectionEtaSeconds: 75);
+        void Apply(MigrationInspectionProgress value) => viewModel.ApplySummary(new JobSummary(job.Id, job.Request, JobState.Running,
+            new(MigrationPhase.Scanning, 1000, 0, 100, 0, Inspection: value), null, null, 1, telemetry));
+        Apply(inspection);
+        Assert.False(viewModel.ProgressIndeterminate);
+        Assert.Equal(25, viewModel.ProgressPercent);
+        Assert.Equal("≈ 25.0%", viewModel.ProgressLabel);
+        Assert.Equal("250 / ≈ 1,000 entries", viewModel.FileCount);
+        Assert.Contains("1m 15s remaining", viewModel.InspectionTimingText);
+        Apply(inspection with { Processed = 99_999, EstimatedTotal = 100_000 });
+        Assert.Equal(99.9, viewModel.ProgressPercent);
+        Apply(inspection with { Processed = 1_000 });
+        Assert.True(viewModel.ProgressIndeterminate);
+        Assert.Contains("total unknown", viewModel.InspectionTimingText);
+        Assert.DoesNotContain("remaining", viewModel.InspectionTimingText);
+    }
+
+    [Fact]
+    public void InspectionRateResetsOnRetryStageAndStall()
+    {
+        var tracker = new DriveMover.Application.InspectionRateTracker();
+        var sample = new MigrationInspectionProgress(MigrationInspectionStage.ListingSource, 10, EstimatedTotal: 100);
+        double? Observe(int count, int seconds, int attempt = 1, MigrationInspectionStage stage = MigrationInspectionStage.ListingSource) =>
+            tracker.Observe(MigrationPhase.Scanning, sample with { Stage = stage, Processed = count }, attempt, TimeSpan.FromSeconds(seconds));
+        Assert.Null(Observe(10, 1));
+        Assert.Equal(10d, Observe(30, 3));
+        Assert.Equal(7d, DriveMover.Application.InspectionRateTracker.RemainingSeconds(sample with { Processed = 30 }, 10));
+        Assert.Null(Observe(30, 13));
+        Assert.Null(Observe(0, 14));
+        Assert.Equal(5d, Observe(10, 16));
+        Assert.Null(Observe(2, 17, stage: MigrationInspectionStage.ListingDestination));
+        Assert.Null(Observe(2, 18, attempt: 2, stage: MigrationInspectionStage.ListingDestination));
+    }
+
+    [Fact]
     public void InspectionProgressUsesLiveCountsAndOnlyDeterminateTotals()
     {
         var viewModel = new MainViewModel(preview: true);

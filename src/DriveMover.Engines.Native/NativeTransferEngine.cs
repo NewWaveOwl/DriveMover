@@ -33,7 +33,9 @@ public sealed class NativeTransferEngine : ITransferEngine
         RequireRunnable(plan);
         progress?.Report(new MigrationProgress(MigrationPhase.Scanning, 0, 0, 0, 0));
         var current = await Task.Run(() => _planner.CreateAsync(plan.Request, cancellationToken,
-            inspection => progress?.Report(new(MigrationPhase.Scanning, plan.TotalBytes, 0, plan.Files.Count, 0, Inspection: inspection))), cancellationToken).ConfigureAwait(false);
+            inspection => progress?.Report(new(MigrationPhase.Scanning, plan.TotalBytes, 0, plan.Files.Count, 0,
+                Inspection: inspection.Stage == MigrationInspectionStage.ListingSource
+                    ? inspection with { EstimatedTotal = plan.ReviewedSourceEntries } : inspection))), cancellationToken).ConfigureAwait(false);
         RequireRunnable(current);
         ValidateReviewedPlan(plan, current);
         return await CopyValidatedPlanAsync(current, progress, cancellationToken).ConfigureAwait(false);

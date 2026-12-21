@@ -584,6 +584,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         public TimeSpan LastCheckpoint { get; private set; }
         private long _lastSent;
         private double _rate;
+        private readonly DriveMover.Application.InspectionRateTracker _inspectionRate = new();
 
         public JobTelemetry Sample(MigrationProgress progress, bool terminal, int errorCount = 0)
         {
@@ -600,9 +601,11 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             LastCheckpoint = elapsed;
             var eta = _rate > 0 && progress.TotalBytes > progress.TransferredBytes
                 ? (double?)(progress.TotalBytes - progress.TransferredBytes) / _rate : null;
+            var inspectionRate = _inspectionRate.Observe(progress.Phase, terminal ? null : progress.Inspection, Current.Attempt, elapsed);
+            var inspectionEta = DriveMover.Application.InspectionRateTracker.RemainingSeconds(progress.Inspection, inspectionRate);
             return new(DateTimeOffset.UtcNow, Current.Attempt, progress.Phase, sent,
                 progress.VerifiedBytes ?? 0, Math.Max(ReviewedBytes, progress.TotalBytes),
-                _rate, eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount);
+                _rate, eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount, inspectionRate, inspectionEta);
         }
     }
 

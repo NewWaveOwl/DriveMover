@@ -8,7 +8,8 @@ public enum JobState { Queued, Running, Paused, Verified, Unverified, Failed, Bl
 
 public sealed record JobTelemetry(DateTimeOffset At, int Attempt, MigrationPhase Phase, long SentBytes,
     long VerifiedBytes, long DiscoveredBytes, double BytesPerSecond, double? EtaSeconds, int RetryCount,
-    DateTimeOffset? RetryAt, long ThrottleWaits, int ErrorCount);
+    DateTimeOffset? RetryAt, long ThrottleWaits, int ErrorCount,
+    double? InspectionEntriesPerSecond = null, double? InspectionEtaSeconds = null);
 
 public sealed record StoredJob(Guid Id, MigrationPlan Plan, JobState State, MigrationProgress Progress,
     MigrationResult? Result = null, string? Error = null, int Attempt = 0, JobTelemetry? Telemetry = null, bool VerifyOnly = false,

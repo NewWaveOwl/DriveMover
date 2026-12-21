@@ -157,7 +157,7 @@ internal sealed class NativeMigrationPlanner
             issues.Add(new PlanIssue(source, "The selection contains no eligible entries.", false));
 
         return new MigrationPlan(request, files, directories.OrderBy(path => path.Length).ToArray(),
-            issues, skipped, available, parallel);
+            issues, skipped, available, parallel, SourceListingEntries: scanned);
     }
 
     private static async Task<PlannedFile> ResolveConflictAsync(PlannedFile file, ConflictPolicy policy,
