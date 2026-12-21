@@ -165,10 +165,15 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             }
             try
             {
+                NamedPipeServerStream CreatePipe() => new(WorkerProtocol.PipeName(runtime.Root), PipeDirection.InOut, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                // Unix pipes use a listening socket. Keep it open between requests so a
+                // new client cannot connect to a listener that is about to be disposed.
+                using var persistentPipe = OperatingSystem.IsWindows() ? null : CreatePipe();
                 while (!token.IsCancellationRequested)
                 {
-                    using var pipe = new NamedPipeServerStream(WorkerProtocol.PipeName(runtime.Root), PipeDirection.InOut, 1,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    using var requestPipe = persistentPipe is null ? CreatePipe() : null;
+                    var pipe = persistentPipe ?? requestPipe!;
                     await pipe.WaitForConnectionAsync(token);
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeout.CancelAfter(TimeSpan.FromSeconds(30));
@@ -185,6 +190,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                         if (request.Command == "stop" && response.Error is null) return;
                     }
                     catch (Exception ex) when (ex is IOException or JsonException or OperationCanceledException) { }
+                    finally { persistentPipe?.Disconnect(); }
                 }
             }
             finally

@@ -47,6 +47,31 @@ public sealed class WorkerTests : IDisposable
     }
 
     [Fact]
+    public async Task WorkerAcceptsRapidSequentialStatusQueries()
+    {
+        var runtime = new AppRuntime(Path.Combine(_root, "rapid-status"));
+        var store = new JobStore(runtime.Root);
+        var plan = new MigrationPlan(new MigrationRequest("source", "destination"), [], [], [], 0, null, 1);
+        var id = Guid.NewGuid();
+        store.Save(new(id, plan, JobState.Stopped, new(MigrationPhase.Stopped, 0, 0, 0, 0)));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new WorkerHost(runtime).RunAsync(cancellation.Token);
+        try
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                var job = await runtime.Worker.GetSummaryAsync(id, cancellation.Token);
+                Assert.Equal(JobState.Stopped, job.State);
+            }
+        }
+        finally
+        {
+            await cancellation.CancelAsync();
+            try { await host; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
     public void InterruptedJobsAreRecoveredWithReviewedPlanAndAttempt()
     {
         var runtime = new AppRuntime(Path.Combine(_root, "state"));
