@@ -43,6 +43,8 @@ All tool names have the prefix `drivemover_v1_`. Responses are typed JSON with `
 
 `path_missing` indicates a missing source, destination or selected filesystem entry. Job listings, status and verification reports include a `recoveryWarning` when worker recovery is blocking an authorized queued migration. Authorized polling retries queue processing when recovery clears.
 
+Job status and listings expose `inspectionStage`, `inspectedEntries`, and `inspectionTotal` during scanning, comparison, folder preparation and verification. The total is null for a listing whose length is still unknown. Inspection counters measure metadata checks independently of transferred and verified payload bytes.
+
 | Tool | Purpose |
 | --- | --- |
 | `discover` | List the profile's granted roots and permissions. |

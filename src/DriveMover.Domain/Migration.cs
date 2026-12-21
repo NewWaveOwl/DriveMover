@@ -64,6 +64,10 @@ public sealed record MigrationPlan(
     public bool CanStart => Issues.All(issue => !issue.IsBlocking) && Conflicts == 0;
 }
 
+public enum MigrationInspectionStage { ListingSource, ListingDestination, CheckingEntries, PreparingFolders, VerifyingFiles, VerifyingFolders }
+
+public sealed record MigrationInspectionProgress(MigrationInspectionStage Stage, int Processed, int? Total = null);
+
 public sealed record MigrationProgress(
     MigrationPhase Phase,
     long TotalBytes,
@@ -76,7 +80,8 @@ public sealed record MigrationProgress(
     long? SentBytes = null,
     DateTimeOffset? RetryAt = null,
     int RetryCount = 0,
-    long ThrottleWaits = 0)
+    long ThrottleWaits = 0,
+    MigrationInspectionProgress? Inspection = null)
 {
     public double Percent => TotalBytes == 0
         ? (Phase == MigrationPhase.Completed ? 100 : 0)

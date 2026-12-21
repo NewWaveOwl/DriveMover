@@ -479,11 +479,13 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             {
                 if (_active != active) return;
                 var previous = active.Current.Progress.Phase;
+                var previousInspection = active.Current.Progress.Inspection?.Stage;
                 progress = progress with { TotalBytes = active.ReviewedBytes, TotalFiles = active.ReviewedFiles };
                 if (active.Current.State == JobState.Pausing) progress = progress with { Phase = MigrationPhase.Pausing };
                 if (active.Current.State == JobState.Stopping) progress = progress with { Phase = MigrationPhase.Stopping };
                 active.Current = active.Current with { Progress = progress };
-                if (active.Clock.Elapsed - active.LastCheckpoint < TimeSpan.FromSeconds(1) && previous == progress.Phase) return;
+                if (active.Clock.Elapsed - active.LastCheckpoint < TimeSpan.FromSeconds(1) && previous == progress.Phase &&
+                    previousInspection == progress.Inspection?.Stage) return;
                 active.Current = active.Current with { Telemetry = active.Sample(progress, terminal: false) };
                 store.Save(active.Current);
             }
@@ -515,7 +517,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                         TotalBytes = active.ReviewedBytes,
                         TransferredBytes = job.VerifyOnly ? result.BytesVerified : current.Progress.TransferredBytes,
                         TotalFiles = active.ReviewedFiles, VerifiedFiles = result.FilesVerified, VerifiedBytes = result.BytesVerified,
-                        ActualBytesCopied = copied, RetryAt = null
+                        ActualBytesCopied = copied, RetryAt = null, Inspection = null
                     } };
             }
             else if (failure is OperationCanceledException || active.Cancellation.IsCancellationRequested)

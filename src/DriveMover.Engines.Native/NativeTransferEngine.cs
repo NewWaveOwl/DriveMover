@@ -21,7 +21,8 @@ public sealed class NativeTransferEngine : ITransferEngine
         if (request.ConflictPolicy == ConflictPolicy.ReplaceApproved)
             throw new InvalidOperationException("Replacement requires an explicitly reviewed migration plan.");
         progress?.Report(new MigrationProgress(MigrationPhase.Scanning, 0, 0, 0, 0));
-        var plan = await PlanAsync(request, cancellationToken).ConfigureAwait(false);
+        var plan = await Task.Run(() => _planner.CreateAsync(request, cancellationToken,
+            inspection => progress?.Report(new(MigrationPhase.Scanning, 0, 0, 0, 0, Inspection: inspection))), cancellationToken).ConfigureAwait(false);
         return await CopyValidatedPlanAsync(plan, progress, cancellationToken).ConfigureAwait(false);
     }
 
@@ -31,7 +32,8 @@ public sealed class NativeTransferEngine : ITransferEngine
         ArgumentNullException.ThrowIfNull(plan);
         RequireRunnable(plan);
         progress?.Report(new MigrationProgress(MigrationPhase.Scanning, 0, 0, 0, 0));
-        var current = await PlanAsync(plan.Request, cancellationToken).ConfigureAwait(false);
+        var current = await Task.Run(() => _planner.CreateAsync(plan.Request, cancellationToken,
+            inspection => progress?.Report(new(MigrationPhase.Scanning, plan.TotalBytes, 0, plan.Files.Count, 0, Inspection: inspection))), cancellationToken).ConfigureAwait(false);
         RequireRunnable(current);
         ValidateReviewedPlan(plan, current);
         return await CopyValidatedPlanAsync(current, progress, cancellationToken).ConfigureAwait(false);
@@ -77,6 +79,9 @@ public sealed class NativeTransferEngine : ITransferEngine
             return new(0, 0, plan.Request, receipts, 0, issues);
         }
         long bytes = 0;
+        var checkedFiles = 0;
+        progress?.Report(new(MigrationPhase.Verifying, total, 0, fileCount, 0,
+            Inspection: new(MigrationInspectionStage.VerifyingFiles, 0, fileCount)));
         foreach (var file in plan.Files)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -101,8 +106,14 @@ public sealed class NativeTransferEngine : ITransferEngine
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
             { issues.Add(new(file.RelativePath, ex.Message)); }
             progress?.Report(new(MigrationPhase.Verifying, total, bytes, fileCount,
-                receipts.Count, file.RelativePath, 0, bytes, 0));
+                receipts.Count, file.RelativePath, 0, bytes, 0,
+                Inspection: new(MigrationInspectionStage.VerifyingFiles, ++checkedFiles, fileCount)));
         }
+        var checkedFolders = 0;
+        if (plan.DestinationDirectories.Count > 0)
+            progress?.Report(new(MigrationPhase.Verifying, total, bytes, fileCount, receipts.Count,
+                ActualBytesCopied: 0, VerifiedBytes: bytes, SentBytes: 0,
+                Inspection: new(MigrationInspectionStage.VerifyingFolders, 0, plan.DestinationDirectories.Count)));
         foreach (var directory in plan.DestinationDirectories)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -115,6 +126,9 @@ public sealed class NativeTransferEngine : ITransferEngine
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
             { issues.Add(new(directory, ex.Message)); }
+            progress?.Report(new(MigrationPhase.Verifying, total, bytes, fileCount, receipts.Count,
+                ActualBytesCopied: 0, VerifiedBytes: bytes, SentBytes: 0,
+                Inspection: new(MigrationInspectionStage.VerifyingFolders, ++checkedFolders, plan.DestinationDirectories.Count)));
         }
         return new(receipts.Count, bytes, plan.Request, receipts, 0, issues);
     }

@@ -68,6 +68,44 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string? Error { get; private set; }
     public string Amount => $"{FormatBytes(Progress.TransferredBytes)} / {FormatBytes(Progress.TotalBytes)}";
     public string Percent => $"{Progress.Percent:F1}%";
+    public bool InspectionActive => Status is "Scanning" or "Verifying" || Status == "Running" && Progress.Inspection is not null;
+    public bool ProgressIndeterminate => InspectionActive && Progress.Inspection?.Total is null;
+    public double DisplayProgressPercent
+    {
+        get
+        {
+            if (!InspectionActive) return Progress.Percent;
+            if (Progress.Inspection is not { Total: int total } inspection) return 0;
+            return total == 0 ? 100 : Math.Clamp(100d * inspection.Processed / total, 0, 100);
+        }
+    }
+    public string DisplayProgressLabel => ProgressIndeterminate ? Status == "Verifying" ? "Verifying…" : "Scanning…" : $"{DisplayProgressPercent:F1}%";
+    public string InspectionLabel => Progress.Inspection?.Stage switch
+    {
+        MigrationInspectionStage.ListingSource => "Scanning source…",
+        MigrationInspectionStage.ListingDestination => "Scanning destination…",
+        MigrationInspectionStage.CheckingEntries => "Checking files and folders…",
+        MigrationInspectionStage.PreparingFolders => "Preparing destination folders…",
+        MigrationInspectionStage.VerifyingFiles => "Checking file hashes…",
+        MigrationInspectionStage.VerifyingFolders => "Checking destination folders…",
+        _ => Status == "Verifying" ? "Verifying destination…" : "Checking files…"
+    };
+    public string ProgressCount
+    {
+        get
+        {
+            if (!InspectionActive) return FileCount;
+            if (Progress.Inspection is not { } inspection) return "Checking metadata…";
+            if (inspection.Total is not int total) return $"{inspection.Processed:N0} entries listed";
+            var unit = inspection.Stage switch
+            {
+                MigrationInspectionStage.PreparingFolders or MigrationInspectionStage.VerifyingFolders => "folders",
+                MigrationInspectionStage.VerifyingFiles => "files",
+                _ => "entries"
+            };
+            return $"{inspection.Processed:N0} / {total:N0} {unit}";
+        }
+    }
     public string Speed => BytesPerSecond > 0 ? $"{BytesPerSecond / 1048576:F1} MiB/s" : "—";
     public bool CanPause => Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Queued";
     public bool CanResume => Status is "Paused" or "Blocked" or "Stopped" or "Failed" or "Unverified";
@@ -286,14 +324,14 @@ public sealed class MainViewModel : Bindable
     public string MigrationStatus => _current?.Status ?? "Idle";
     public bool CurrentFailed => _current?.IsFailed == true;
     public string ProgressAmount => _current?.Amount ?? "0 B / 0 B";
-    public double ProgressPercent => _current?.Progress.Percent ?? 0;
-    public string ProgressLabel => _current?.Percent ?? "0.0%";
+    public double ProgressPercent => _current?.DisplayProgressPercent ?? 0;
+    public bool ProgressIndeterminate => _current?.ProgressIndeterminate == true;
+    public string ProgressLabel => _current?.DisplayProgressLabel ?? "0.0%";
     public string TransferEstimate => _current is null ? "Select a source and destination to start" :
         _current.Status == "Verified" ? "Verification complete" :
-        _current.Status == "Scanning" ? "Checking files…" :
-        _current.Status == "Verifying" ? "Verifying destination…" :
+        _current.InspectionActive ? _current.InspectionLabel :
         _current.BytesPerSecond > 0 ? $"{_current.Speed} · {_current.Estimate}" : "Speed and time estimate unavailable";
-    public string FileCount => _current?.FileCount ?? "0 / 0 files";
+    public string FileCount => _current?.ProgressCount ?? "0 / 0 files";
     public string EngineSummary => _current is null ? "Automatic engine · 64 MiB buffer" : $"{_current.Engine} · {_current.Request.BufferMiB} MiB buffer";
     public string ZeroSummary => _current?.Request.ZeroLocalFileCopies == true ? "Zero Local File Copies: ON" : "Zero Local File Copies: OFF";
     public string ActionLabel => _current is null ? "Start migration" : _current.Action;

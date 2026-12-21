@@ -7,6 +7,44 @@ namespace DriveMover.Tests;
 public sealed class DesktopReviewTests
 {
     [Fact]
+    public void InspectionProgressUsesLiveCountsAndOnlyDeterminateTotals()
+    {
+        var viewModel = new MainViewModel(preview: true);
+        var job = viewModel.CurrentJob!;
+        var scanning = new MigrationProgress(MigrationPhase.Scanning, 1000, 0, 100, 0);
+        void Apply(MigrationProgress progress, JobState state = JobState.Running) =>
+            viewModel.ApplySummary(new JobSummary(job.Id, job.Request, state, progress, null, null, 1));
+        // A worker from an earlier build does not send inspection fields.
+        Apply(scanning);
+        Assert.True(viewModel.ProgressIndeterminate);
+        Assert.Equal("Scanning…", viewModel.ProgressLabel);
+        Apply(scanning with { Inspection = new(MigrationInspectionStage.ListingSource, 12) });
+        Assert.True(viewModel.ProgressIndeterminate);
+        Assert.Equal("12 entries listed", viewModel.FileCount);
+
+        Apply(scanning with { Inspection = new(MigrationInspectionStage.CheckingEntries, 25, 100) });
+        Assert.False(viewModel.ProgressIndeterminate);
+        Assert.Equal(25, viewModel.ProgressPercent);
+        Assert.Equal("25 / 100 entries", viewModel.FileCount);
+        viewModel.SelectMode(!viewModel.EasyMode);
+        Assert.Equal(25, viewModel.ProgressPercent);
+        Assert.Equal("Checking files and folders…", viewModel.TransferEstimate);
+
+        Apply(scanning with { Phase = MigrationPhase.Paused, Inspection = new(MigrationInspectionStage.ListingSource, 12) }, JobState.Paused);
+        Assert.False(viewModel.ProgressIndeterminate);
+        Assert.False(job.InspectionActive);
+        Apply(new(MigrationPhase.Copying, 1000, 500, 100, 50));
+        Assert.Equal(50, viewModel.ProgressPercent);
+        Assert.Equal("50 / 100 files", viewModel.FileCount);
+
+        Apply(new(MigrationPhase.Verifying, 1000, 200, 100, 20,
+            Inspection: new(MigrationInspectionStage.VerifyingFiles, 75, 100)));
+        Assert.Equal(75, viewModel.ProgressPercent);
+        Assert.Equal("75 / 100 files", viewModel.FileCount);
+        Assert.Equal(20, job.Progress.VerifiedFiles);
+    }
+
+    [Fact]
     public void EasySelectionLinesPreserveExactWhitespace()
     {
         var selected = EasyMigrationDialog.ParseSelectionLines(" Reports\r\nReports \n\nParent/ Child \r\n ");

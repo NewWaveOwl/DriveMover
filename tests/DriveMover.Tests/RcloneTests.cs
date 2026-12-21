@@ -67,12 +67,39 @@ public sealed class RcloneTests : IDisposable
     }
 
     [Fact]
+    public async Task DirectCloudReportsScanComparisonFolderAndVerificationProgress()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        var samples = new List<MigrationProgress>();
+        var result = await engine.ExecutePlanAsync(plan, new InlineProgress(samples.Add));
+        Assert.True(result.ProviderVerified);
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Scanning &&
+            sample.Inspection is { Stage: MigrationInspectionStage.ListingSource, Processed: 3, Total: null } && sample.TransferredBytes == 0);
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Scanning &&
+            sample.Inspection is { Stage: MigrationInspectionStage.ListingDestination, Processed: 2, Total: null });
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.CheckingEntries, Processed: 3, Total: 3 });
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.PreparingFolders, Processed: 2, Total: 2 });
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Copying && sample.Inspection is null);
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Verifying &&
+            sample.Inspection is { Stage: MigrationInspectionStage.VerifyingFiles, Processed: 2, Total: 2 } && sample.VerifiedFiles == 2);
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.VerifyingFolders, Processed: 1, Total: 1 });
+        Assert.Equal(MigrationPhase.Completed, samples[^1].Phase);
+        Assert.Null(samples[^1].Inspection);
+    }
+
+    [Fact]
     public async Task ReportsHashMismatchAndNeverReplacesExistingFile()
     {
         var runner = new FakeRunner { WrongCopiedHash = true };
         var engine = Engine(runner);
-        var result = await engine.CopyAsync(Request);
+        var plan = await engine.PlanAsync(Request);
+        var samples = new List<MigrationProgress>();
+        var result = await engine.ExecutePlanAsync(plan, new InlineProgress(samples.Add));
         Assert.Equal(1, result.FilesVerified);
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.VerifyingFiles, Processed: 2, Total: 2 }
+            && sample.VerifiedFiles == 1);
         Assert.Single(result.VerificationIssues!);
         var later = await engine.PlanAsync(Request);
         Assert.False(later.CanStart);
@@ -294,6 +321,13 @@ public sealed class RcloneTests : IDisposable
         Assert.NotEqual(0, baseline.ExitCode);
         var error = await Assert.ThrowsAsync<RcloneException>(() => runner.ReadFileAsync(source, async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
         Assert.Equal(baseline.Failure, error.Failure);
+        var missingRoot = new RemoteLocation("syntheticlocal", Path.Combine(_root, "missing").Replace('\\', '/'));
+        string[] listArgs = ["lsjson", missingRoot.Argument, "--recursive", "--hash"];
+        var baselineListing = await runner.RunAsync(listArgs, default);
+        var failedListing = await runner.ListAsync<JsonElement>(listArgs, default);
+        Assert.NotEqual(0, baselineListing.ExitCode);
+        Assert.Equal(baselineListing.Failure, failedListing.Response.Failure);
+        Assert.Empty(failedListing.Entries);
         var shortFile = Path.Combine(_root, "short.txt");
         await File.WriteAllTextAsync(shortFile, "short");
         var shorter = new RemoteLocation("syntheticlocal", shortFile.Replace('\\', '/'));
@@ -309,6 +343,7 @@ public sealed class RcloneTests : IDisposable
         var first = Directory.CreateDirectory(Path.Combine(_root, "reviewed-source"));
         var second = Directory.CreateDirectory(Path.Combine(_root, "changed-source"));
         await File.WriteAllTextAsync(Path.Combine(first.FullName, "file.txt"), "AAA");
+        await File.WriteAllTextAsync(Path.Combine(first.FullName, "second file.txt"), "CCC");
         await File.WriteAllTextAsync(Path.Combine(second.FullName, "file.txt"), "BBB");
         var config = Path.Combine(_root, "dedicated-test.conf");
         var remote = new RemoteLocation("syntheticremote", "file.txt");
@@ -330,6 +365,14 @@ public sealed class RcloneTests : IDisposable
         Assert.Equal("AAA", System.Text.Encoding.UTF8.GetString(streamed.ToArray()));
         var listing = await bound.RunAsync(["lsjson", remote.Name + ":", "--recursive", "--hash"], default);
         listing.RequireSuccess();
+        var counts = new List<int>();
+        var incremental = await bound.ListAsync<JsonElement>(["lsjson", remote.Name + ":", "--recursive", "--hash"], default, counts.Add);
+        incremental.Response.RequireSuccess();
+        Assert.Equal([1, 2], counts);
+        var expectedEntries = JsonSerializer.Deserialize<JsonElement[]>(listing.Output)!.OrderBy(entry => entry.GetProperty("Path").GetString()).ToArray();
+        var actualEntries = incremental.Entries.OrderBy(entry => entry.GetProperty("Path").GetString()).ToArray();
+        Assert.Equal(new[] { "file.txt", "second file.txt" }, actualEntries.Select(entry => entry.GetProperty("Path").GetString()));
+        Assert.All(expectedEntries.Zip(actualEntries), pair => Assert.True(JsonElement.DeepEquals(pair.First, pair.Second)));
         var hash = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes("AAA")));
         Assert.Contains(hash, listing.Output, StringComparison.OrdinalIgnoreCase);
         await Assert.ThrowsAsync<IOException>(() => bound.RunAsync(["mkdir", remote.Name + ":new"], default));
@@ -467,6 +510,11 @@ public sealed class RcloneTests : IDisposable
             try { await host; } catch (OperationCanceledException) { }
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         }
+    }
+
+    private sealed class InlineProgress(Action<MigrationProgress> report) : IProgress<MigrationProgress>
+    {
+        public void Report(MigrationProgress value) => report(value);
     }
 
     private sealed record FakeEntry(string Path, long Size, bool IsDir, Dictionary<string, string>? Hashes, string? MimeType = null)

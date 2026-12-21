@@ -90,10 +90,10 @@
                 <TextBlock Text="{Binding SourceName, StringFormat='From {0}'}" FontSize="16" TextWrapping="Wrap"/>
                 <TextBlock Text="{Binding DestinationName, StringFormat='To {0}'}" FontSize="16" TextWrapping="Wrap"/>
                 <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Text="{Binding ProgressPercent, StringFormat='{}{0:F1}%'}" FontSize="34" Foreground="{StaticResource PurpleBrush}"/>
+                  <TextBlock Text="{Binding ProgressLabel}" FontSize="34" Foreground="{StaticResource PurpleBrush}"/>
                   <TextBlock Grid.Column="1" Text="{Binding ProgressAmount}" FontSize="16"/>
                 </Grid>
-                <ProgressBar Classes="migration" Value="{Binding ProgressPercent}" Maximum="100" />
+                <ProgressBar Classes="migration" Value="{Binding ProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100" />
                 <Grid ColumnDefinitions="*,Auto">
                   <TextBlock Text="{Binding FileCount}" />
                   <TextBlock Grid.Column="1" Classes="caption" Text="{Binding TransferEstimate}"/>
@@ -131,9 +131,9 @@
                             <TextBlock Text="{Binding MigrationName}" FontSize="15" TextWrapping="Wrap"/>
                             <TextBlock Grid.Column="1" Text="{Binding Status}" Classes="status-label"/>
                           </Grid>
-                          <ProgressBar Classes="migration" Value="{Binding Progress.Percent}" Maximum="100"/>
+                          <ProgressBar Classes="migration" Value="{Binding DisplayProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"/>
                           <Grid ColumnDefinitions="*,Auto">
-                            <TextBlock Classes="caption" Text="{Binding FileCount}"/>
+                            <TextBlock Classes="caption" Text="{Binding ProgressCount}"/>
                             <TextBlock Grid.Column="1" Classes="caption" Text="{Binding Amount}"/>
                           </Grid>
                           <WrapPanel Orientation="Horizontal">
@@ -228,7 +228,7 @@
                     <TextBlock Text="{Binding ProgressAmount}" FontSize="20" TextTrimming="CharacterEllipsis" />
                     <TextBlock Grid.Column="1" Text="{Binding ProgressLabel}" FontSize="20" Foreground="{StaticResource PurpleBrush}" />
                   </Grid>
-                  <ProgressBar Classes="migration" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" />
+                  <ProgressBar Classes="migration" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" />
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                     <TextBlock Classes="caption" Text="{Binding TransferEstimate}" TextTrimming="CharacterEllipsis" />
                     <TextBlock Grid.Column="1" Classes="caption" Text="{Binding FileCount}" />
@@ -316,7 +316,11 @@
                         <Grid ColumnDefinitions="2*,1*,1.45*,1.1*,1*,2*" ColumnSpacing="10">
                           <TextBlock Text="{Binding MigrationName}" FontSize="12" TextTrimming="CharacterEllipsis" />
                           <TextBlock Grid.Column="1" Text="{Binding Engine}" FontSize="12" TextTrimming="CharacterEllipsis" />
-                          <TextBlock Grid.Column="2" Text="{Binding Amount}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <StackPanel Grid.Column="2" Spacing="4" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Amount}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                            <ProgressBar Classes="migration" IsVisible="{Binding InspectionActive}" Value="{Binding DisplayProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"/>
+                            <TextBlock Classes="caption" IsVisible="{Binding InspectionActive}" Text="{Binding ProgressCount}" TextTrimming="CharacterEllipsis"/>
+                          </StackPanel>
                           <TextBlock Grid.Column="3" Text="{Binding Speed}" FontSize="12" TextTrimming="CharacterEllipsis" />
                           <TextBlock Grid.Column="4" Text="{Binding Status}" Classes="status-label" Classes.failed="{Binding IsFailed}" TextTrimming="CharacterEllipsis" />
                           <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="4">
