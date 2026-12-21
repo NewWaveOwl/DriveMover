@@ -83,10 +83,11 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string Estimate => Telemetry?.EtaSeconds is > 0 and < 315360000
         ? TimeSpan.FromSeconds(Telemetry.EtaSeconds.Value).ToString(@"d\.hh\:mm\:ss", CultureInfo.InvariantCulture) + " estimated" : "—";
 
-    public void Update(MigrationProgress value, double rate)
+    public void Update(MigrationProgress value, double rate, JobState state = JobState.Running, string? error = null)
     {
-        Progress = value; BytesPerSecond = Math.Max(0, rate);
-        Status = value.Phase switch
+        Progress = value;
+        Error = error;
+        Status = state != JobState.Running ? state.ToString() : value.Phase switch
         {
             MigrationPhase.Scanning => "Scanning",
             MigrationPhase.Copying => "Running",
@@ -98,6 +99,7 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
             MigrationPhase.Blocked => "Blocked",
             _ => "Failed"
         };
+        BytesPerSecond = Status is "Paused" or "Failed" or "Verified" ? 0 : Math.Max(0, rate);
         Notify(string.Empty);
     }
 
@@ -134,9 +136,12 @@ public sealed class MainViewModel : Bindable
     private bool _busy;
     private bool _cleanupBusy;
 
-    public MainViewModel()
+    public MainViewModel() : this(Program.IsPreview) { }
+
+    internal MainViewModel(bool preview)
     {
-        _runtime = Program.IsPreview ? null : new AppRuntime();
+        Preview = preview;
+        _runtime = Preview ? null : new AppRuntime();
         _router = _runtime?.Router ?? new MigrationRouter([_native]);
         if (_runtime is not null)
         {
@@ -155,7 +160,7 @@ public sealed class MainViewModel : Bindable
         DestinationExplorer.PropertyChanged += (_, _) => Notify(nameof(CanReviewSelection));
         foreach (var name in new[] { "Dashboard", "Connections", "New migration", "File explorer", "Active transfers", "History", "Settings" })
             Navigation.Add(new NavItem(name) { IsActive = name == _page });
-        if (Program.IsPreview) PopulatePreview();
+        if (Preview) PopulatePreview();
         else
         {
             RefreshDrives();
@@ -178,7 +183,7 @@ public sealed class MainViewModel : Bindable
     public bool CanReviewSelection => !Preview && CanStart && SourceExplorer.HasFolder &&
         DestinationExplorer.HasFolder && !SourceExplorer.IsLoading && !DestinationExplorer.IsLoading &&
         SourceExplorer.SelectedRelativePaths.Count > 0;
-    public bool Preview => Program.IsPreview;
+    public bool Preview { get; }
     public string Page => _page;
     public bool ShowDashboard => Page is "Dashboard" or "Active transfers" or "History";
     public bool ShowConnections => Page == "Connections";
@@ -259,7 +264,7 @@ public sealed class MainViewModel : Bindable
 
     public IReadOnlyList<JobViewModel> DisplayJobs => Jobs.Where(j =>
         (Page != "History" || j.Status is "Verified" or "Failed" or "Unverified" or "Stopped") &&
-        (Page != "Active transfers" || QueueFilter == "All" || QueueFilter == j.Status ||
+        (Page != "Active transfers" || EasyMode || QueueFilter == "All" || QueueFilter == j.Status ||
             QueueFilter == "Running" && j.Status is "Scanning" or "Verifying" or "Retrying" or "Pausing" or "Stopping")).ToArray();
     public bool HasJobs => DisplayJobs.Count > 0;
     public bool HasOlderJobs => Page is "History" or "Active transfers" && _historyCursor.HasValue;
@@ -442,7 +447,7 @@ public sealed class MainViewModel : Bindable
         finally { _refreshing = false; }
     }
 
-    private void ApplySummary(JobSummary snapshot, bool append = false)
+    internal void ApplySummary(JobSummary snapshot, bool append = false)
     {
         var job = Jobs.FirstOrDefault(item => item.Id == snapshot.Id);
         if (job is null)
@@ -453,8 +458,7 @@ public sealed class MainViewModel : Bindable
         job.Result = snapshot.Result;
         job.VerifyOnly = snapshot.VerifyOnly;
         job.Telemetry = snapshot.Telemetry;
-        job.Update(snapshot.Progress, snapshot.Telemetry?.BytesPerSecond ?? 0);
-        if (snapshot.State != JobState.Running) job.SetStatus(snapshot.State.ToString(), snapshot.Error);
+        job.Update(snapshot.Progress, snapshot.Telemetry?.BytesPerSecond ?? 0, snapshot.State, snapshot.Error);
     }
 
     private async Task RefreshJobsAsync()

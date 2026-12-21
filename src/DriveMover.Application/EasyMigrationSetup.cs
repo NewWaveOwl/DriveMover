@@ -11,8 +11,6 @@ public static class EasyMigrationSetup
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(destination);
-        source = source.Trim();
-        destination = destination.Trim();
         var directSource = RemoteLocation.IsRemote(source);
         var directDestination = RemoteLocation.IsRemote(destination);
         if (directSource) source = RemoteLocation.Parse(source).ToString();
@@ -24,12 +22,23 @@ public static class EasyMigrationSetup
         if (selectedPaths is { Count: 0 })
             throw new ArgumentException("Choose at least one source folder or file, or choose all files.");
 
-        var selection = selectedPaths?.Select(path => path.Trim()).Distinct(StringComparer.Ordinal).ToArray();
+        // Whitespace can be part of a filename. Deduplicate only identical paths.
+        var selection = selectedPaths?.Distinct(StringComparer.Ordinal).ToArray();
         if (selection is not null && selection.Any(path => directSource
             ? !RemoteLocation.ValidRelative(path)
             : string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path) ||
                 path.Split('/', '\\').Any(part => part is "" or "." or "..")))
             throw new ArgumentException("Choose source-relative folders or files within the selected source.");
+
+        if (!directSource && OperatingSystem.IsWindows())
+        {
+            // Win32 normalizes trailing spaces and dots in ordinary filesystem paths.
+            // Refuse ambiguous components before the native planner can resolve a sibling.
+            foreach (var path in new[] { source, destination }.Concat(selection ?? []))
+                if (path.Split('/', '\\').Any(part => part is not ("." or "..") &&
+                    (part.EndsWith(' ') || part.EndsWith('.'))))
+                    throw new ArgumentException("Windows filesystem paths with trailing spaces or dots are ambiguous. Choose an exact supported path.");
+        }
 
         var request = new MigrationRequest(source, destination, BufferMiB: 8, ZeroLocalFileCopies: zeroLocalCopies,
             Engine: EnginePreference.Automatic, Action: MigrationAction.Copy, ConflictPolicy: ConflictPolicy.VerifyOrFail,

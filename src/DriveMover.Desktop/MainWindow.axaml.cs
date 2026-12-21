@@ -80,10 +80,16 @@ public partial class MainWindow : Window
             return;
         }
         if (!_viewModel.CanStart || (fromExplorer && !_viewModel.CanReviewSelection)) return;
+        var defaults = _viewModel.SetupDefaults(fromExplorer);
+        if (_viewModel.EasyMode && defaults.SelectedRelativePaths?.Any(path => path.Contains('\r') || path.Contains('\n')) == true)
+        {
+            await ShowInformationAsync("Selection requires Pro", "Use the Pro file explorer for names containing line breaks.");
+            return;
+        }
         Window dialog = _viewModel.EasyMode
-            ? new EasyMigrationDialog(_viewModel.Router, _viewModel.SetupDefaults(fromExplorer),
+            ? new EasyMigrationDialog(_viewModel.Router, defaults,
                 () => _viewModel.Drives.ToArray(), ConnectCloudAsync)
-            : new MigrationDialog(_viewModel.Router, _viewModel.SetupDefaults(fromExplorer),
+            : new MigrationDialog(_viewModel.Router, defaults,
                 _viewModel.Drives.Select(drive => drive.Path).ToArray());
         var plan = await dialog.ShowDialog<MigrationPlan?>(this);
         if (plan is not null) await _viewModel.StartAsync(plan);
@@ -283,7 +289,8 @@ public partial class MainWindow : Window
             verify.Click += async (_, _) =>
             {
                 try { await _viewModel.Runtime.Worker.VerifyAsync(job.Id); details.Close(); }
-                catch (IOException ex) { await ShowInformationAsync("Verification could not be queued", ex.Message); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                { await ShowInformationAsync("Verification could not be queued", ex.Message, details); }
             };
             cleanup.Click += async (_, _) => { details.Close(); await ReviewCleanupAsync(job); };
             var issueRows = new System.Collections.ObjectModel.ObservableCollection<string>(
@@ -300,7 +307,8 @@ public partial class MainWindow : Window
                     foreach (var issue in page.Issues) issueRows.Add($"{issue.Path}: {issue.Message}");
                     moreIssues.IsVisible = page.Issues.Count > 0 && issueRows.Count < (job.Result?.IssueCount ?? 0);
                 }
-                catch (IOException ex) { await ShowInformationAsync("Issues could not load", ex.Message, details); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                { await ShowInformationAsync("Issues could not load", ex.Message, details); }
                 finally { moreIssues.IsEnabled = true; }
             };
             var panel = new StackPanel { Margin = new Thickness(24), Spacing = 14, Children =
@@ -322,7 +330,10 @@ public partial class MainWindow : Window
                         $"{sample.At.ToLocalTime():g} · attempt {sample.Attempt} · {sample.Phase} · " +
                         $"{JobViewModel.FormatBytes(sample.SentBytes)} sent · {sample.RetryCount} retries · {sample.ErrorCount} errors").ToArray() });
                 }
-                catch (IOException ex) { panel.Children.Add(new TextBlock { Text = ex.Message, TextWrapping = Avalonia.Media.TextWrapping.Wrap }); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                {
+                    panel.Children.Add(new TextBlock { Text = $"Transfer activity unavailable. {ex.Message}", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+                }
             }
             details.Content = new ScrollViewer { Content = panel };
             await details.ShowDialog(this);
@@ -339,7 +350,8 @@ public partial class MainWindow : Window
         });
         if (file?.TryGetLocalPath() is not { } path) return;
         try { await MigrationReports.ExportAsync(_viewModel.Runtime.Worker, job.Id, path, csv); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { await ShowInformationAsync("Export failed", ex.Message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
+        { await ShowInformationAsync("Export failed", ex.Message, owner); }
     }
 
     private async Task ReviewCleanupAsync(JobViewModel job)

@@ -115,7 +115,10 @@ public partial class EasyMigrationDialog : Window
     }
 
     private static string RequirePath(string? text, string label) =>
-        string.IsNullOrWhiteSpace(text) ? throw new ArgumentException($"Choose a {label} folder.") : text.Trim();
+        string.IsNullOrWhiteSpace(text) ? throw new ArgumentException($"Choose a {label} folder.") : text;
+
+    internal static string[] ParseSelectionLines(string? text) =>
+        (text ?? "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
 
     private void BackClick(object? sender, RoutedEventArgs e)
     {
@@ -143,7 +146,7 @@ public partial class EasyMigrationDialog : Window
             var source = RequirePath(SourcePath.Text, "source");
             var destination = RequirePath(DestinationPath.Text, "destination");
             var selected = SelectedFolders.IsChecked == true
-                ? (SelectedPaths.Text ?? "").Split(['\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                ? ParseSelectionLines(SelectedPaths.Text)
                 : null;
             var request = EasyMigrationSetup.Create(source, destination, ZeroCopies.IsChecked == true, selected,
                 _defaults.BandwidthLimitMiB, _defaults.ApiRequestsPerSecond);
@@ -205,7 +208,9 @@ public partial class EasyMigrationDialog : Window
             var relative = Path.GetRelativePath(Path.GetFullPath(RequirePath(SourcePath.Text, "source")), folder);
             if (relative is "." or ".." || Path.IsPathRooted(relative) || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 throw new ArgumentException("Choose a subfolder within the source.");
-            SelectedPaths.Text = string.IsNullOrWhiteSpace(SelectedPaths.Text) ? relative : SelectedPaths.Text + Environment.NewLine + relative;
+            if (relative.Contains('\r') || relative.Contains('\n'))
+                throw new NotSupportedException("Use the Pro file explorer for folder names containing line breaks.");
+            SelectedPaths.Text = string.IsNullOrEmpty(SelectedPaths.Text) ? relative : SelectedPaths.Text + Environment.NewLine + relative;
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException) { ErrorText.Text = ex.Message; }
     }

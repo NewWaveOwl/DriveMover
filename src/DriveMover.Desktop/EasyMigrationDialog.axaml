@@ -44,7 +44,7 @@
               <TextBox x:Name="SelectedPaths" AcceptsReturn="True" MinHeight="100" TextWrapping="Wrap"
                        PlaceholderText="One source-relative folder or filename per line" AutomationProperties.Name="Selected relative paths"/>
               <Button x:Name="AddLocalFolder" Classes="outline" Content="Add a source subfolder" Click="AddFolderClick"/>
-              <TextBlock Classes="caption" Text="For cloud paths use relative names such as Documents/Work." TextWrapping="Wrap"/>
+              <TextBlock Classes="caption" Text="Enter exact relative names such as Documents/Work. Spaces in names are preserved." TextWrapping="Wrap"/>
             </StackPanel>
             <Border Classes="card" Background="{StaticResource SidebarBrush}" Padding="14">
               <StackPanel Spacing="7">

@@ -49,6 +49,48 @@ public sealed class EasyModeTests : IDisposable
     }
 
     [Fact]
+    public async Task EasyCopiesTheExactSelectedFolderWhenNamesDifferByLeadingSpace()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(_root, "source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(_root, "target")).FullName;
+        var selected = Directory.CreateDirectory(Path.Combine(source, " Reports")).FullName;
+        var unselected = Directory.CreateDirectory(Path.Combine(source, "Reports")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(selected, "fixture.txt"), "selected");
+        await File.WriteAllTextAsync(Path.Combine(unselected, "fixture.txt"), "unselected");
+
+        var request = EasyMigrationSetup.Create(source, target, false, [" Reports"]);
+        var router = new MigrationRouter([new NativeTransferEngine()]);
+        var plan = await router.PlanAsync(request);
+        Assert.True(plan.CanStart);
+        Assert.Equal(Path.Combine(" Reports", "fixture.txt"), Assert.Single(plan.Files).RelativePath);
+        var result = await router.ExecutePlanAsync(plan);
+        Assert.Equal(1, result.FilesVerified);
+        Assert.Equal("selected", await File.ReadAllTextAsync(Path.Combine(target, " Reports", "fixture.txt")));
+        Assert.False(Directory.Exists(Path.Combine(target, "Reports")));
+    }
+
+    [Fact]
+    public void EasyKeepsSpacesInDirectCloudRootsAndRelativeNames()
+    {
+        var paths = new[] { " Reports", "Reports ", "Reports", "Parent / Child " };
+        var request = EasyMigrationSetup.Create("rclone://google/Source ", "rclone://yandex/ Destination ",
+            true, paths);
+        Assert.Equal("rclone://google/Source ", request.SourcePath);
+        Assert.Equal("rclone://yandex/ Destination ", request.DestinationPath);
+        Assert.Equal(paths, request.SelectedRelativePaths);
+    }
+
+    [Fact]
+    public void EasyRefusesWindowsPathAliasesInsteadOfSelectingASibling()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.Throws<ArgumentException>(() => EasyMigrationSetup.Create(@"C:\source", @"C:\target", false, ["Reports "]));
+        Assert.Throws<ArgumentException>(() => EasyMigrationSetup.Create(@"C:\source", @"C:\target", false, ["Reports."]));
+        Assert.Throws<ArgumentException>(() => EasyMigrationSetup.Create(@"C:\source ", @"C:\target", false));
+        Assert.Throws<ArgumentException>(() => EasyMigrationSetup.Create(@"C:\source", @"C:\target ", false));
+    }
+
+    [Fact]
     public void FirstLaunchDefaultsToEasyAndModeSwitchPreservesTransferPreferences()
     {
         var store = new SettingsStore(_root);
