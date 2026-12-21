@@ -327,6 +327,7 @@ public sealed class RcloneTests : IDisposable
 
     public void Dispose()
     {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         // Windows can keep a recently executed test binary locked briefly after process exit.
         for (var attempt = 0; ; attempt++)
         {
