@@ -42,6 +42,16 @@ function Test-Copy ([string]$Root, [string]$Name) {
             throw 'Packaged payload verification failed.'
         }
         if (!(Test-Path -LiteralPath (Join-Path $source 'fixture.txt'))) { throw 'Original fixture was removed.' }
+        $profile = & $cli mcp create 'Synthetic release client' | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $profile.Enabled) { throw 'Packaged MCP profile creation failed.' }
+        & $cli mcp grant $profile.Id $source read | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Packaged MCP grant failed.' }
+        & $cli mcp enable $profile.Id | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Packaged MCP profile enable failed.' }
+        $smoke = & $cli mcp smoke $profile.Id | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or !$smoke.Connected -or $smoke.ToolCount -ne 9) { throw 'Packaged MCP handshake failed.' }
+        & $cli mcp disable $profile.Id | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Packaged MCP profile disable failed.' }
     }
     finally {
         & $cli worker stop | Out-Null

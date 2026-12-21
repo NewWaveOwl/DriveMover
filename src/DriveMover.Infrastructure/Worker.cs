@@ -10,9 +10,10 @@ using DriveMover.Engines.Rclone;
 namespace DriveMover.Infrastructure;
 
 internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null, long? Cursor = null, int Offset = 0,
-    JobState? State = null, bool Confirmed = false);
+    JobState? State = null, bool Confirmed = false, Guid? AgentProfileId = null);
 internal sealed record WorkerResponse(Guid Id = default, JobPage? Page = null, JobSummary? Summary = null,
-    MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null, IReadOnlyList<JobTelemetry>? Telemetry = null);
+    MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null, IReadOnlyList<JobTelemetry>? Telemetry = null,
+    string? ErrorCode = null, AgentVerificationReport? AgentReport = null);
 internal sealed class WorkerMessageTooLargeException() : IOException("Migration metadata exceeds the worker message limit.");
 
 internal static class WorkerProtocol
@@ -45,6 +46,27 @@ public sealed class WorkerClient(string root)
 {
     public async Task<Guid> SubmitAsync(MigrationPlan plan, CancellationToken token = default) =>
         (await SendAsync(new("submit", Plan: plan), token)).Id;
+
+    public async Task<Guid> SubmitAgentPlanAsync(Guid profile, Guid plan, CancellationToken token = default) =>
+        (await SendAsync(new("agent-submit", plan, AgentProfileId: profile), token)).Id;
+
+    public async Task<JobPage> ListAgentJobsAsync(Guid profile, long? before = null, CancellationToken token = default) =>
+        (await SendAsync(new("agent-list", Cursor: before, AgentProfileId: profile), token)).Page ?? throw new IOException("Worker returned no agent jobs.");
+
+    public async Task<JobSummary> GetAgentJobAsync(Guid profile, Guid job, CancellationToken token = default) =>
+        (await SendAsync(new("agent-summary", job, AgentProfileId: profile), token)).Summary ?? throw new IOException("Worker returned no agent job.");
+
+    public async Task<AgentVerificationReport> GetAgentReportAsync(Guid profile, Guid job, CancellationToken token = default) =>
+        (await SendAsync(new("agent-report", job, AgentProfileId: profile), token)).AgentReport ?? throw new IOException("Worker returned no agent report.");
+
+    public async Task PauseAgentJobAsync(Guid profile, Guid job, CancellationToken token = default) =>
+        await SendAsync(new("agent-pause", job, AgentProfileId: profile), token);
+
+    public async Task ResumeAgentJobAsync(Guid profile, Guid job, CancellationToken token = default) =>
+        await SendAsync(new("agent-resume", job, AgentProfileId: profile), token);
+
+    public async Task StopAgentJobAsync(Guid profile, Guid job, bool confirmed, CancellationToken token = default) =>
+        await SendAsync(new("agent-cancel", job, Confirmed: confirmed, AgentProfileId: profile), token);
 
     public async Task<JobPage> ListPageAsync(long? cursor = null, CancellationToken token = default, JobState? state = null) =>
         (await SendAsync(new("list", Cursor: cursor, State: state), token)).Page ?? throw new IOException("Worker returned no job page.");
@@ -113,7 +135,11 @@ public sealed class WorkerClient(string root)
         }
         await WorkerProtocol.WriteAsync(pipe, request, token);
         var response = await WorkerProtocol.ReadAsync<WorkerResponse>(pipe, token);
-        if (response.Error is not null) throw new IOException(response.Error);
+        if (response.Error is not null)
+        {
+            if (response.ErrorCode is { } code) throw new AgentAccessException(code, response.Error);
+            throw new IOException(response.Error);
+        }
         return response;
     }
 
@@ -182,6 +208,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                         var request = await WorkerProtocol.ReadAsync<WorkerRequest>(pipe, timeout.Token);
                         WorkerResponse response;
                         try { response = Handle(store, request); }
+                        catch (AgentAccessException ex) { response = new(Error: DiagnosticRedactor.Redact(ex.Message), ErrorCode: ex.Code); }
                         catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)
                         { response = new(Error: DiagnosticRedactor.Redact(ex.Message)); }
                         catch (Microsoft.Data.Sqlite.SqliteException) { response = new(Error: "Worker could not read or update the job database."); }
@@ -213,11 +240,12 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         lock (_gate)
         {
             if (!_queueFaulted && _active is { } active && active.Clock.Elapsed - active.LastCheckpoint >= TimeSpan.FromSeconds(1) &&
-                request.Command is "list" or "summary" or "telemetry")
+                request.Command is "list" or "summary" or "telemetry" or "agent-list" or "agent-summary")
             {
                 active.Current = active.Current with { Telemetry = active.Sample(active.Current.Progress, terminal: false) };
                 store.Save(active.Current);
             }
+            if (request.AgentProfileId is Guid profileId) return HandleAgent(store, request, profileId);
             switch (request.Command)
             {
                 case "list":
@@ -254,29 +282,96 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                 case "resume":
                 case "verify":
                     var existing = store.Get(request.Id) ?? throw new IOException("Worker job is missing.");
-                    // Each command selects the next operation independently of the last attempt.
-                    // Resume always retries the reviewed transfer; verify is read-only.
-                    var verifyOnly = request.Command == "verify";
-                    if (existing.State is JobState.Queued or JobState.Running)
-                    {
-                        if (existing.VerifyOnly != verifyOnly) throw new IOException("The job has already been scheduled for another operation.");
-                        return new(request.Id);
-                    }
-                    if (existing.State is JobState.Pausing or JobState.Stopping)
-                        throw new IOException("Wait for the current interruption to finish.");
-                    if (!verifyOnly && existing.State == JobState.Verified)
-                        throw new IOException("The verified migration is complete.");
-                    store.Save(existing with
-                    {
-                        State = JobState.Queued, Progress = QueuedProgress(existing.Plan),
-                        Error = null, Result = null, Telemetry = null, VerifyOnly = verifyOnly
-                    }, recordAttempt: false);
+                    ScheduleRetry(store, existing, request.Command == "verify");
                     PumpQueue(store);
                     return new(request.Id);
                 default:
                     throw new IOException("Unknown command or invalid reviewed plan.");
             }
         }
+    }
+
+    private WorkerResponse HandleAgent(JobStore store, WorkerRequest request, Guid profileId)
+    {
+        var agents = runtime.Agents;
+        if (request.Command == "agent-submit")
+        {
+            // Use the immutable plan ID as the job ID. A lost acknowledgement or repeated
+            // request across sessions cannot create another job, including after a restart.
+            if (store.GetSummary(request.Id) is { } existing)
+                return agents.WithProfile(profileId, "submit", request.Id, profile =>
+                {
+                    RequireAgentJob(profile, existing);
+                    return new WorkerResponse(existing.Id);
+                });
+            var response = agents.WithApprovedPlan(profileId, request.Id, (profile, reviewed) =>
+            {
+                _router.Select(reviewed.Plan.Request);
+                if (reviewed.Plan.ConnectionRevision is { } revision && revision != runtime.Connections.Revision())
+                    throw new AgentAccessException("plan_stale", "Cloud connections changed. Review a new plan.");
+                store.Save(new(request.Id, reviewed.Plan, JobState.Queued, QueuedProgress(reviewed.Plan),
+                    AgentProfileId: profile.Id, AgentRevision: profile.Revision, AgentName: profile.Name), recordAttempt: false);
+                return new WorkerResponse(request.Id);
+            });
+            PumpQueue(store);
+            return response;
+        }
+
+        if (request.Command is not ("agent-list" or "agent-summary" or "agent-report" or "agent-pause" or "agent-resume" or "agent-cancel"))
+            throw new AgentAccessException("action_denied", "This operation is not available to agents.");
+        var result = agents.WithProfile(profileId, request.Command, request.Id == Guid.Empty ? null : request.Id, profile =>
+        {
+            if (request.Command == "agent-list")
+                return new WorkerResponse(Page: store.ListSummaries(request.Cursor, agentProfile: profile.Id, agentRevision: profile.Revision));
+            var summary = store.GetSummary(request.Id) ?? throw new AgentAccessException("job_denied", "Job is outside the agent's current authorization.");
+            RequireAgentJob(profile, summary);
+            if (request.Command == "agent-summary") return new WorkerResponse(Summary: summary);
+            if (request.Command == "agent-report")
+            {
+                var plan = store.GetPlan(request.Id) ?? throw new IOException("Reviewed plan is missing.");
+                return new WorkerResponse(AgentReport: AgentService.BuildReport(summary, plan));
+            }
+            if (request.Command == "agent-resume")
+            {
+                var job = store.Get(request.Id) ?? throw new AgentAccessException("job_denied", "Job is outside the agent's current authorization.");
+                AgentPermissions.RequirePlan(profile, job.Plan);
+                ScheduleRetry(store, job, verifyOnly: false);
+            }
+            else
+            {
+                if (request.Command == "agent-cancel" && !request.Confirmed)
+                    throw new AgentAccessException("confirmation_required", "Confirm stopping the migration.");
+                Interrupt(store, request.Id, request.Command == "agent-cancel");
+            }
+            return new WorkerResponse(request.Id);
+        });
+        if (request.Command is "agent-pause" or "agent-resume" or "agent-cancel") PumpQueue(store);
+        return result;
+    }
+
+    private static void RequireAgentJob(AgentProfile profile, JobSummary job)
+    {
+        if (job.AgentProfileId != profile.Id || job.AgentRevision != profile.Revision)
+            throw new AgentAccessException("job_denied", "Job is outside the agent's current authorization.");
+    }
+
+    private static void ScheduleRetry(JobStore store, StoredJob existing, bool verifyOnly)
+    {
+        // Each command selects the next operation independently of the last attempt.
+        if (existing.State is JobState.Queued or JobState.Running)
+        {
+            if (existing.VerifyOnly != verifyOnly) throw new IOException("The job has already been scheduled for another operation.");
+            return;
+        }
+        if (existing.State is JobState.Pausing or JobState.Stopping)
+            throw new IOException("Wait for the current interruption to finish.");
+        if (!verifyOnly && existing.State == JobState.Verified)
+            throw new IOException("The verified migration is complete.");
+        store.Save(existing with
+        {
+            State = JobState.Queued, Progress = QueuedProgress(existing.Plan),
+            Error = null, Result = null, Telemetry = null, VerifyOnly = verifyOnly
+        }, recordAttempt: false);
     }
 
     private static MigrationProgress QueuedProgress(MigrationPlan plan) =>

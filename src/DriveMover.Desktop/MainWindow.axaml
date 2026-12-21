@@ -404,6 +404,13 @@
             <TextBlock Text="Settings" FontSize="32" />
             <TextBlock Classes="muted" Text="Saved defaults for new migrations." />
             <Border Classes="card" Padding="20">
+              <StackPanel Spacing="10">
+                <TextBlock Classes="section" Text="Agent integration" />
+                <TextBlock Text="Connect local MCP clients, grant folder access and review agent migration plans." TextWrapping="Wrap" />
+                <Button Classes="outline" Content="Manage agent integration" Click="AgentSettingsClick" />
+              </StackPanel>
+            </Border>
+            <Border Classes="card" Padding="20">
               <StackPanel Spacing="18">
                 <TextBlock Classes="section" Text="Transfer preferences" />
                 <Grid ColumnDefinitions="*,220">
