@@ -119,6 +119,22 @@ public sealed class RcloneTests : IDisposable
     }
 
     [Fact]
+    public async Task AgentBoundPreflightRejectsChangedAccountsBeforeListingAnyFiles()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var request = Request with { ZeroLocalFileCopies = true };
+        await Assert.ThrowsAsync<IOException>(() => engine.PlanBoundAsync(request, "different-source", runner.AccountBinding));
+        await Assert.ThrowsAsync<IOException>(() => engine.PlanBoundAsync(request, runner.SourceBinding, "different-target"));
+        Assert.DoesNotContain(runner.Commands, command => command[0] == "lsjson");
+        var reviewed = await engine.PlanBoundAsync(request, runner.SourceBinding, runner.AccountBinding);
+        Assert.True(reviewed.CanStart);
+        Assert.Equal(runner.SourceBinding, reviewed.SourceAccountBinding);
+        Assert.Equal(runner.AccountBinding, reviewed.DestinationAccountBinding);
+        Assert.Empty(runner.Published);
+    }
+
+    [Fact]
     public async Task ReviewedPlanCannotPublishAfterDestinationAccountChangesOrWithoutBinding()
     {
         var runner = new FakeRunner();
@@ -311,6 +327,7 @@ public sealed class RcloneTests : IDisposable
 
     public void Dispose()
     {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         // Windows can keep a recently executed test binary locked briefly after process exit.
         for (var attempt = 0; ; attempt++)
         {

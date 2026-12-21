@@ -1,6 +1,8 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <PackageReference Include="ModelContextProtocol" Version="2.5.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.16" />
     <ProjectReference Include="..\DriveMover.Application\DriveMover.Application.csproj" />
     <ProjectReference Include="..\DriveMover.Domain\DriveMover.Domain.csproj" />
     <ProjectReference Include="..\DriveMover.Infrastructure\DriveMover.Infrastructure.csproj" />
