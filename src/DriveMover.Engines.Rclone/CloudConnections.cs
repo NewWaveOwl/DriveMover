@@ -70,6 +70,8 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file));
     }
 
+    internal string? TryConfigFingerprint() => File.Exists(configPath) ? ConfigFingerprint() : null;
+
     public string Revision()
     {
         var path = configPath + ".revision";

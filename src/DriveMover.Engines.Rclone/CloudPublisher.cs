@@ -142,7 +142,7 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
         }
     }
 
-    private async Task<CloudAccess> GetAccessAsync(CloudConnection connection, bool forceRefresh, CancellationToken token)
+    private async Task<(CloudAccess Access, string? Fingerprint)> GetAccessAsync(CloudConnection connection, bool forceRefresh, CancellationToken token)
     {
         // Serialize token refreshes without retaining credentials between calls or migrations.
         await _credentialGate.WaitAsync(token);
@@ -151,14 +151,15 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
             CloudAccess? access = null;
             try { access = await connections.AccessAsync(connection, token); }
             catch (RcloneException ex) when (ex.Failure == RcloneFailure.Authentication) { }
-            if (!forceRefresh && access is not null && access.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1)) return access;
+            if (!forceRefresh && access is not null && access.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1))
+                return (access, connections.TryConfigFingerprint());
             // Rclone owns refresh. Read the current token again after opening the backend.
             var root = new RemoteLocation(connection.Name, "").Argument;
             var refreshed = await runner.RunAsync(["about", root, "--json"], token);
             if (refreshed.Failure is RcloneFailure.Permanent or RcloneFailure.Authentication or RcloneFailure.Missing)
                 refreshed = await runner.RunAsync(["lsjson", root, "--max-depth", "1"], token);
             refreshed.RequireSuccess();
-            return await connections.AccessAsync(connection, token);
+            return (await connections.AccessAsync(connection, token), connections.TryConfigFingerprint());
         }
         finally { _credentialGate.Release(); }
     }
@@ -187,7 +188,14 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
     private async Task<(CloudAccess Access, string Binding)> GetVerifiedAccessAsync(CloudConnection connection,
         string? expectedBinding, bool forceRefresh, CancellationToken token)
     {
-        var access = await GetAccessAsync(connection, forceRefresh, token);
+        var (access, binding, _) = await GetVerifiedAccessWithFingerprintAsync(connection, expectedBinding, forceRefresh, token);
+        return (access, binding);
+    }
+
+    private async Task<(CloudAccess Access, string Binding, string? Fingerprint)> GetVerifiedAccessWithFingerprintAsync(
+        CloudConnection connection, string? expectedBinding, bool forceRefresh, CancellationToken token)
+    {
+        var (access, fingerprint) = await GetAccessAsync(connection, forceRefresh, token);
         var uri = connection.Provider switch
         {
             "drive" => $"{GoogleApi}/about?fields=user(permissionId)",
@@ -241,7 +249,7 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
             _copy.UseYandexPipe = true;
             DriveMover.Application.TransferLimits.SourceStorageRestricted = true;
         }
-        return (access, binding);
+        return (access, binding, fingerprint);
     }
 
     private async Task<string> GoogleParentAsync(string folder, CloudAccess access, CancellationToken token)
