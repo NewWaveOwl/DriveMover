@@ -7,16 +7,35 @@ namespace DriveMover.Infrastructure;
 public sealed record AppSettings(EnginePreference Engine = EnginePreference.Automatic, int BufferMiB = 64,
     int ParallelTransfers = 1, int MemoryBudgetMiB = 256, bool ZeroLocalFileCopies = false,
     int BandwidthLimitMiB = 0, int ApiRequestsPerSecond = 0, bool EasyMode = true, bool ModeSelected = false,
-    bool PersistFolderMetadata = false)
+    bool PersistFolderMetadata = false,
+    bool NotifyOnCompletion = false, bool NotifyOnFailure = false,
+    bool EnableDiskStaging = false, string? StagingDirectory = null, int StagingBudgetMiB = 0)
 {
     public void Validate()
     {
         if (!Enum.IsDefined(Engine)) throw new ArgumentException("Unknown transfer engine.");
         if (ZeroLocalFileCopies && Engine == EnginePreference.Native)
             throw new ArgumentException("Zero Local File Copies requires a direct cloud engine.");
+        if (EnableDiskStaging)
+        {
+            if (ZeroLocalFileCopies)
+                throw new ArgumentException("Disable Zero Local File Copies before enabling temporary disk staging.");
+            if (Engine is EnginePreference.Rclone or EnginePreference.DirectCloud)
+                throw new ArgumentException("Temporary disk staging applies only to native filesystem routes.");
+            if (string.IsNullOrWhiteSpace(StagingDirectory))
+                throw new ArgumentException("Choose an explicit temporary staging directory.");
+            if (StagingBudgetMiB is < 1 or > 1048576)
+                throw new ArgumentOutOfRangeException(nameof(StagingBudgetMiB), "Temporary disk-staging budget must be between 1 and 1048576 MiB.");
+        }
+        else if (StagingBudgetMiB is < 0 or > 1048576)
+        {
+            throw new ArgumentOutOfRangeException(nameof(StagingBudgetMiB), "Temporary disk-staging budget must be between 0 and 1048576 MiB.");
+        }
         MigrationRouter.ValidateResources(new("", "", BufferMiB, ZeroLocalFileCopies, Engine,
             ParallelTransfers: ParallelTransfers, MemoryBudgetMiB: MemoryBudgetMiB,
-            BandwidthLimitMiB: BandwidthLimitMiB, ApiRequestsPerSecond: ApiRequestsPerSecond));
+            BandwidthLimitMiB: BandwidthLimitMiB, ApiRequestsPerSecond: ApiRequestsPerSecond,
+            StagingDirectory: EnableDiskStaging ? StagingDirectory : null,
+            StagingBudgetMiB: EnableDiskStaging ? StagingBudgetMiB : 0));
     }
 }
 

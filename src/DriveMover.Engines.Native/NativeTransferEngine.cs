@@ -182,6 +182,14 @@ public sealed class NativeTransferEngine : ITransferEngine
         long lastReport = -100;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         var workerToken = cancellation.Token;
+        using var staging = !string.IsNullOrWhiteSpace(plan.Request.StagingDirectory)
+            ? DiskStagingWorkspace.Open(
+                plan.Request.StagingDirectory,
+                plan.Request.StagingBudgetMiB,
+                CanonicalOverlapPath(Normalize(plan.Request.SourcePath)),
+                CanonicalOverlapPath(Normalize(plan.Request.DestinationPath)),
+                RequireSafeExisting(Normalize(plan.Request.SourcePath)).HasFlag(FileAttributes.Directory))
+            : null;
 
         void Report(long bytes, bool copied, string file)
         {
@@ -211,7 +219,7 @@ public sealed class NativeTransferEngine : ITransferEngine
                     var file = plan.Files[index];
                     if (file.Disposition != FileDisposition.Identical)
                         buffer ??= GC.AllocateUninitializedArray<byte>(checked(plan.Request.BufferMiB * 1024 * 1024));
-                    var receipt = await CopyFileAsync(file, buffer, (bytes, copied) => Report(bytes, copied, file.RelativePath),
+                    var receipt = await CopyFileAsync(file, buffer, staging, (bytes, copied) => Report(bytes, copied, file.RelativePath),
                         workerToken).ConfigureAwait(false);
                     receipts[index] = receipt;
                     lock (progressLock)
@@ -265,7 +273,7 @@ public sealed class NativeTransferEngine : ITransferEngine
     }
 
     private static async Task<VerifiedFile> CopyFileAsync(PlannedFile file, byte[]? buffer,
-        Action<long, bool> report, CancellationToken token)
+        DiskStagingWorkspace? staging, Action<long, bool> report, CancellationToken token)
     {
         CheckSource(file);
         CheckAncestors(file.DestinationPath);
@@ -292,39 +300,75 @@ public sealed class NativeTransferEngine : ITransferEngine
         }
 
         if (buffer is null) throw new IOException($"The verified destination changed: {file.RelativePath}");
-        return await TransferAndPublishAsync(file, buffer, bytes => report(bytes, true), token).ConfigureAwait(false);
+        return await TransferAndPublishAsync(file, buffer, staging, bytes => report(bytes, true), token).ConfigureAwait(false);
     }
 
     private static async Task<VerifiedFile> TransferAndPublishAsync(PlannedFile file, byte[] buffer,
-        Action<long> report, CancellationToken token)
+        DiskStagingWorkspace? staging, Action<long> report, CancellationToken token)
     {
         var directory = Path.GetDirectoryName(file.DestinationPath)!;
         var temporary = Path.Combine(directory, $".drivemover-{Guid.NewGuid():N}.partial");
         var backup = Path.Combine(directory, $".drivemover-{Guid.NewGuid():N}.backup");
         var created = false;
         var replaced = false;
+        await using var stageLease = staging is not null ? await staging.LeaseAsync(file.Length, token).ConfigureAwait(false) : null;
         try
         {
             string expected;
-            using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            if (stageLease is not null)
             {
-                await using var input = OpenRead(file.SourcePath);
-                await using var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
-                    FileShare.None, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                created = true;
-                int count;
-                while ((count = await input.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
+                using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
                 {
-                    await TransferLimits.BandwidthAsync(count, token);
-                    await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
-                    hash.AppendData(buffer, 0, count);
-                    report(count);
+                    await using var input = OpenRead(file.SourcePath);
+                    await using var stagedOut = new FileStream(stageLease.StageFilePath, FileMode.CreateNew, FileAccess.Write,
+                        FileShare.None, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    int count;
+                    while ((count = await input.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
+                    {
+                        await TransferLimits.BandwidthAsync(count, token);
+                        await stagedOut.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+                        hash.AppendData(buffer, 0, count);
+                        report(count);
+                    }
+                    await stagedOut.FlushAsync(token).ConfigureAwait(false);
+                    expected = Convert.ToHexString(hash.GetHashAndReset());
                 }
-                await output.FlushAsync(token).ConfigureAwait(false);
-                expected = Convert.ToHexString(hash.GetHashAndReset());
-            }
+                CheckSource(file);
+                if (await HashAsync(stageLease.StageFilePath, token).ConfigureAwait(false) != expected)
+                    throw new IOException($"Temporary staged checksum mismatch: {file.RelativePath}");
 
-            CheckSource(file);
+                await using (var stagedIn = OpenRead(stageLease.StageFilePath))
+                await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 1, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                {
+                    created = true;
+                    int count;
+                    while ((count = await stagedIn.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
+                        await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+                    await output.FlushAsync(token).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                {
+                    await using var input = OpenRead(file.SourcePath);
+                    await using var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                        FileShare.None, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    created = true;
+                    int count;
+                    while ((count = await input.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
+                    {
+                        await TransferLimits.BandwidthAsync(count, token);
+                        await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+                        hash.AppendData(buffer, 0, count);
+                        report(count);
+                    }
+                    await output.FlushAsync(token).ConfigureAwait(false);
+                    expected = Convert.ToHexString(hash.GetHashAndReset());
+                }
+                CheckSource(file);
+            }
             if (await HashAsync(temporary, token).ConfigureAwait(false) != expected)
                 throw new IOException($"Temporary destination checksum mismatch: {file.RelativePath}");
             File.SetLastWriteTimeUtc(temporary, file.ModifiedUtc);

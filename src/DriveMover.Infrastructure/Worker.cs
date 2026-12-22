@@ -173,10 +173,12 @@ public sealed class WorkerClient(string root)
     }
 }
 
-public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.MigrationRouter? router = null)
+public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.MigrationRouter? router = null,
+    LocalNotificationService? notifications = null)
 {
     private readonly object _gate = new();
     private readonly DriveMover.Application.MigrationRouter _router = router ?? runtime.Router;
+    private readonly LocalNotificationService _notifications = notifications ?? runtime.Notifications;
     private ActiveJob? _active;
     private bool _shuttingDown;
     private bool _queueFaulted;
@@ -191,6 +193,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         {
             var store = new JobStore(runtime.Root);
             store.RecoverInterrupted();
+            RecoverStagingDirectories(store);
             lock (_gate)
             {
                 _recoveryWarning = RecoverProcesses();
@@ -500,6 +503,33 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         { return "Worker process ownership could not be established. New transfers are blocked until recovery records can be read."; }
     }
 
+    private void RecoverStagingDirectories(JobStore store)
+    {
+        var candidates = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        try
+        {
+            if (runtime.Settings.Load().StagingDirectory is { Length: > 0 } configured)
+                candidates.Add(configured);
+        }
+        catch (IOException) { }
+
+        try
+        {
+            foreach (var job in store.ListSummaries().Jobs)
+            {
+                if (!string.IsNullOrWhiteSpace(job.Request.StagingDirectory))
+                    candidates.Add(job.Request.StagingDirectory);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException) { }
+
+        foreach (var directory in candidates)
+        {
+            try { DriveMover.Engines.Native.DiskStagingWorkspace.PurgeOwnedArtifacts(directory); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }
+        }
+    }
+
     private async Task ExecuteAsync(JobStore store, ActiveJob active)
     {
         var job = active.Current;
@@ -578,7 +608,12 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             var errorCount = current.State is JobState.Failed or JobState.Blocked
                 ? 1 : current.Result?.VerificationIssues?.Count ?? 0;
             current = current with { Telemetry = active.Sample(current.Progress, terminal: true, errorCount: errorCount) };
-            try { store.Save(current); }
+            try
+            {
+                store.Save(current);
+                try { _notifications.RecordJobOutcome(current, runtime.Settings.Load()); }
+                catch (IOException) { }
+            }
             catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
             {
                 _queueFaulted = true;

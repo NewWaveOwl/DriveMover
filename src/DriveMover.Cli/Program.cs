@@ -23,7 +23,7 @@ var json = args.Contains("--json");
 args = args.Where(arg => arg != "--json").ToArray();
 void WriteJson<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value, MigrationReports.Json));
 
-if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "tune" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker")
+if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "tune" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker" or "stats" or "notifications" or "staging")
 {
     using var cts = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -129,6 +129,58 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" 
                 break;
             case ["worker", "stop"]:
                 await runtime.Worker.StopAsync(cts.Token); break;
+            case ["stats"]:
+            case ["stats", "--limit", _]:
+            case ["stats", "--job", _]:
+            {
+                Guid? filterJob = null;
+                var limit = 90;
+                if (args is ["stats", "--limit", var rawLimit])
+                    limit = int.TryParse(rawLimit, out var parsed) ? parsed : throw new ArgumentException("Invalid --limit value.");
+                else if (args is ["stats", "--job", var rawJob])
+                    filterJob = Guid.TryParse(rawJob, out var parsedId) ? parsedId : throw new ArgumentException("Invalid --job ID.");
+                var stats = await TransferStatisticsService.BuildAsync(runtime.Worker, filterJob, limit, cts.Token);
+                if (json) { WriteJson(stats); break; }
+                Console.WriteLine($"Jobs: {stats.TotalJobs} total · {stats.VerifiedJobs} verified · {stats.FailedOrBlockedJobs} failed/blocked · {stats.ActiveOrQueuedJobs} active/queued");
+                Console.WriteLine($"Verified: {stats.TotalFilesVerified:N0} files ({stats.TotalBytesVerified:N0} bytes) · Sent: {stats.TotalBytesSent:N0} bytes");
+                Console.WriteLine($"Speed: peak {stats.PeakBytesPerSecond / 1048576d:F2} MiB/s · avg {stats.AverageActiveBytesPerSecond / 1048576d:F2} MiB/s · peak {stats.PeakFilesPerSecond:F1} files/s");
+                Console.WriteLine($"Pacing & retries: {stats.TotalRetries} retries · {stats.TotalThrottleWaits} throttle waits · {stats.TotalApiWaitSeconds:F2}s API wait");
+                break;
+            }
+            case ["notifications", "list"]:
+            {
+                var records = runtime.Notifications.List();
+                if (json) { WriteJson(records); break; }
+                foreach (var record in records)
+                    Console.WriteLine($"{record.At:u}\t{record.Kind}\t{record.JobId}\t{record.Title}\t{record.Message}");
+                break;
+            }
+            case ["notifications", "clear"]:
+                runtime.Notifications.Clear();
+                if (json) WriteJson(new { Cleared = true });
+                break;
+            case ["staging", "status"]:
+            case ["staging", "status", _]:
+            {
+                var dir = args.Length == 3 ? args[2] : runtime.Settings.Load().StagingDirectory;
+                if (string.IsNullOrWhiteSpace(dir))
+                    throw new ArgumentException("Specify a staging directory or configure one in settings.");
+                var stagingStatus = DiskStagingWorkspace.Inspect(dir);
+                if (json) { WriteJson(stagingStatus); break; }
+                Console.WriteLine($"{stagingStatus.WorkspacePath}\tActiveFiles={stagingStatus.ActiveStageFiles}\tUsedBytes={stagingStatus.UsedBytes}\tFreeBytes={stagingStatus.AvailableVolumeBytes}");
+                break;
+            }
+            case ["staging", "purge"]:
+            case ["staging", "purge", _]:
+            {
+                var dir = args.Length == 3 ? args[2] : runtime.Settings.Load().StagingDirectory;
+                if (string.IsNullOrWhiteSpace(dir))
+                    throw new ArgumentException("Specify a staging directory or configure one in settings.");
+                var purged = DiskStagingWorkspace.PurgeOwnedArtifacts(dir);
+                if (json) { WriteJson(purged); break; }
+                Console.WriteLine($"Removed {purged.RemovedFiles} temporary staging files ({purged.ReclaimedBytes:N0} bytes).");
+                break;
+            }
             default: throw new ArgumentException("Unknown connection, Rclone or worker command. See CLI help.");
         }
         if (json && args[0] is "pause" or "resume" or "stop" or "cancel" or "verify" or "report" or "diagnostics") WriteJson(new { Accepted = true });
@@ -244,6 +296,8 @@ DriveMover CLI — local and direct cloud migration
   jobs [--state State] | status <job-id> | jobs detail <job-id> | jobs plan <job-id>
   start <reviewed-plan.json> | pause <job-id> | resume <job-id> [--buffer MiB] | stop <job-id> --yes
   verify <job-id> | report <job-id> <path> --format json|csv | diagnostics <path>
+  stats [--job <job-id> | --limit N] | notifications list | notifications clear
+  staging status [dir] | staging purge [dir]
   settings show | settings set <settings.json> | worker stop
   mcp help | mcp profiles | mcp config <profile-id> codex|claude
   plan <source> <existing-destination-folder> [options]
@@ -253,6 +307,7 @@ Options: --buffer MiB --parallel N --budget MiB --bwlimit MiB/s --api-rate N --j
          --include 'glob;glob' --exclude 'glob;glob' --extensions 'jpg;pdf'
          --min-bytes N --max-bytes N --select 'relative;relative'
          --keep-both | --replace-approved
+         --staging-dir <existing-folder> --staging-budget <MiB> --no-staging
          --move --engine Automatic|Native|Rclone|DirectCloud --zero-local-copies --detach
 Direct cloud endpoints use rclone://name/folder or cloud://name/folder. Ctrl+C detaches the CLI from a submitted worker job.
 Replacement approval applies to the reviewed destination. A move requires separate interactive cleanup confirmation.
@@ -270,6 +325,9 @@ static MigrationRequest ParseRequest(string[] args, AppSettings defaults)
     var policy = ConflictPolicy.VerifyOrFail;
     var engine = defaults.Engine;
     var zero = defaults.ZeroLocalFileCopies;
+    var stagingDir = !zero && defaults.EnableDiskStaging && !RemoteLocation.IsRemote(args[1]) && !RemoteLocation.IsRemote(args[2])
+        ? defaults.StagingDirectory : null;
+    var stagingBudget = stagingDir is not null ? defaults.StagingBudgetMiB : 0;
     string include = "", exclude = "", extensions = "";
     long? minimum = null, maximum = null;
     string[]? selected = null;
@@ -305,7 +363,10 @@ static MigrationRequest ParseRequest(string[] args, AppSettings defaults)
             case "--keep-both": policy = ConflictPolicy.KeepBoth; break;
             case "--replace-approved": policy = ConflictPolicy.ReplaceApproved; break;
             case "--move": action = MigrationAction.MoveAfterVerification; break;
-            case "--zero-local-copies": zero = true; break;
+            case "--zero-local-copies": zero = true; stagingDir = null; stagingBudget = 0; break;
+            case "--staging-dir": stagingDir = Value(name); break;
+            case "--staging-budget": stagingBudget = IntValue(name); break;
+            case "--no-staging": stagingDir = null; stagingBudget = 0; break;
             case "--detach": break;
             case "--engine":
                 if (!Enum.TryParse(Value(name), true, out engine) || !Enum.IsDefined(engine))
@@ -315,7 +376,8 @@ static MigrationRequest ParseRequest(string[] args, AppSettings defaults)
         }
     }
     return new MigrationRequest(args[1], args[2], buffer, zero, engine, action, policy,
-        new MigrationFilter(include, exclude, extensions, minimum, maximum), parallel, budget, selected, bandwidth, apiRate);
+        new MigrationFilter(include, exclude, extensions, minimum, maximum), parallel, budget, selected, bandwidth, apiRate,
+        stagingDir, stagingBudget);
 }
 
 sealed class ConsoleProgress : IProgress<MigrationProgress>

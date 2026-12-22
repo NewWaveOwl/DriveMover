@@ -31,7 +31,9 @@ public sealed record MigrationRequest(
     int MemoryBudgetMiB = 256,
     IReadOnlyList<string>? SelectedRelativePaths = null,
     int BandwidthLimitMiB = 0,
-    int ApiRequestsPerSecond = 0);
+    int ApiRequestsPerSecond = 0,
+    string? StagingDirectory = null,
+    int StagingBudgetMiB = 0);
 
 public sealed record PlannedFile(
     string RelativePath,
