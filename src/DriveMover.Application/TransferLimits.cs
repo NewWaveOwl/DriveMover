@@ -20,6 +20,12 @@ public sealed class TransferLimits : IDisposable
     private readonly int _apiRate;
     private long _waits;
     private long _sent;
+    private volatile bool _restricted;
+    public static bool SourceStorageRestricted
+    {
+        get => Current.Value?._restricted ?? false;
+        set { if (Current.Value is { } limits) limits._restricted = value; }
+    }
     private readonly ConcurrentDictionary<string, byte> _recovery = new();
 
     private TransferLimits(MigrationRequest request)
@@ -40,7 +46,7 @@ public sealed class TransferLimits : IDisposable
     public static void RecordRecovery(string path) => Current.Value?._recovery.TryAdd(path, 0);
     public static void ClearRecovery(string path) => Current.Value?._recovery.TryRemove(path, out _);
     public static string[] PossibleRecoveryObjects => Current.Value?._recovery.Keys.ToArray() ?? [];
-    public static int ApiRate => Current.Value?._apiRate ?? 0;
+    public static int ApiRate => TransferTuning.Current?.Status.Settings.ApiRate ?? Current.Value?._apiRate ?? 0;
     public static DateTimeOffset? RetryAt { get => RetryDeadline.Value; set => RetryDeadline.Value = value; }
     public static Task BandwidthAsync(int bytes, CancellationToken token) =>
         Current.Value is { } limits ? limits.WaitAsync(limits._bandwidth, bytes, token) : Task.CompletedTask;
@@ -54,6 +60,7 @@ public sealed class TransferLimits : IDisposable
         if (Current.Value is not { } limits) return;
         lock (limits._feedback)
         {
+            TransferTuning.Current?.Feedback(true);
             limits._penalty = Math.Min(16, limits._penalty * 2);
             limits._nextRequest = Math.Max(limits._nextRequest,
                 Now + Math.Max(retryAfter?.TotalSeconds ?? 0, limits._penalty));
@@ -84,7 +91,8 @@ public sealed class TransferLimits : IDisposable
                     delay = _nextRequest - now;
                     if (delay <= 0)
                     {
-                        _nextRequest = now + (_apiRate > 0 ? _penalty / _apiRate : 0);
+                        var rate = ApiRate;
+                        _nextRequest = now + (rate > 0 ? _penalty / rate : 0);
                         return;
                     }
                 }

@@ -170,7 +170,8 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public JobTelemetry? Telemetry { get; set; }
     public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits" +
         (Telemetry is { } sample && (sample.FilesPerSecond > 0 || sample.ApiWaitSeconds > 0)
-            ? $" · {sample.FilesPerSecond:F2} files/s · {sample.ApiWaitSeconds:N1}s API wait (summed)" : "");
+            ? $" · {sample.FilesPerSecond:F2} files/s · {sample.ApiWaitSeconds:N1}s API wait (summed)" : "") +
+        (Progress.SourceStorageRestricted ? " · Yandex storage restriction · using Rclone" : "");
     public string RetryTime => Telemetry?.RetryAt is { } time ? $"Retry at {time.ToLocalTime():T}" : "";
     public string FileCount => $"{Progress.VerifiedFiles:N0} / {Progress.TotalFiles:N0} files";
     public string Estimate => Telemetry?.EtaSeconds is > 0 and < 315360000

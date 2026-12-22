@@ -219,7 +219,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             progress?.Report(new(phase, total, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
                 VerifiedBytes: alreadyVerified, SentBytes: TransferLimits.Sent, RetryAt: retryAt, RetryCount: retries,
                 ThrottleWaits: TransferLimits.Waits, Inspection: inspection,
-                PublishedFiles: published, ApiWaitSeconds: TransferLimits.ApiWaitSeconds));
+                PublishedFiles: published, SourceStorageRestricted: TransferLimits.SourceStorageRestricted, ApiWaitSeconds: TransferLimits.ApiWaitSeconds));
         // Directories are created without replacing objects, before provider-native create-only publication.
         var foldersPrepared = 0;
         var folderTotal = fresh.DestinationDirectories.Count + 1;
@@ -241,38 +241,48 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var progressLock = new object();
         try
         {
-        await Parallel.ForEachAsync(pending, new ParallelOptions
-        {
-            MaxDegreeOfParallelism = fresh.EffectiveParallelTransfers, CancellationToken = cancellationToken
-        }, async (file, token) =>
-        {
-            long fileBytes = 0;
-            void OnProgress(long bytes)
+            var tuning = TransferTuning.Current ?? new TransferTuning(fresh.Request);
+            using var tuningScope = tuning.Attach();
+            var cloud = copy as CloudPublisher;
+            await SmallFilePipeline.RunAsync(pending, chunk, tuning,
+                cloud is null ? null : (file, ct) => cloud.PrefetchAsync(file, plan.SourceAccountBinding!, ct),
+                Publish, cancellationToken);
+
+            async Task Publish(PlannedFile file, byte[]? data, CancellationToken token)
             {
+                long fileBytes = 0;
+                void OnProgress(long bytes)
+                {
+                    lock (progressLock)
+                    {
+                        var latest = Math.Clamp(bytes, fileBytes, file.Length);
+                        copied += latest - fileBytes;
+                        fileBytes = latest;
+                        retryAt = null;
+                        Report(MigrationPhase.Copying, Math.Min(total, alreadyVerified + copied), identicalFiles);
+                    }
+                }
+                void Retrying()
+                {
+                    lock (progressLock)
+                    {
+                        retries++;
+                        retryAt = TransferLimits.RetryAt;
+                        Report(MigrationPhase.Retrying, alreadyVerified + copied, identicalFiles);
+                    }
+                }
+                if (data is not null && cloud is not null)
+                    await cloud.PublishPreparedAsync(targetConnection, file, chunk, OnProgress, Retrying, token,
+                        plan.DestinationAccountBinding, plan.SourceAccountBinding, doubleBuffered, data);
+                else
+                    await copy.PublishAsync(targetConnection, file, chunk, OnProgress, Retrying, token,
+                        plan.DestinationAccountBinding, plan.SourceAccountBinding, doubleBuffered);
                 lock (progressLock)
                 {
-                    var latest = Math.Clamp(bytes, fileBytes, file.Length);
-                    copied += latest - fileBytes;
-                    fileBytes = latest;
-                    retryAt = null;
-                    Report(MigrationPhase.Copying, Math.Min(total, alreadyVerified + copied), identicalFiles);
+                    published++;
+                    OnProgress(file.Length);
                 }
             }
-            await copy.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
-            {
-                lock (progressLock)
-                {
-                    retries++;
-                    retryAt = TransferLimits.RetryAt;
-                    Report(MigrationPhase.Retrying, alreadyVerified + copied, identicalFiles);
-                }
-            }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding, doubleBuffered);
-            lock (progressLock)
-            {
-                published++;
-                OnProgress(file.Length);
-            }
-        });
         }
         catch (Exception ex) when (cancellationToken.IsCancellationRequested)
         {

@@ -49,7 +49,12 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
 
     public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
         Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null,
-        bool doubleBuffered = false)
+        bool doubleBuffered = false) =>
+        await PublishPreparedAsync(destination, file, chunkMiB, progress, retrying, token, expectedBinding, expectedSourceBinding, doubleBuffered, null);
+
+    internal async Task PublishPreparedAsync(CloudConnection destination, PlannedFile file, int chunkMiB,
+        Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding, string? expectedSourceBinding,
+        bool doubleBuffered, byte[]? prepared)
     {
         var source = RemoteLocation.Parse(file.SourcePath);
         var target = RemoteLocation.Parse(file.DestinationPath);
@@ -79,12 +84,12 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
                     ? current : await connections.RequireAsync(source.Name, token);
                 var (sourceAccess, sourceBinding) = await PublicationAccessAsync(sourceConnection, expectedSourceBinding, forceRefresh, attempt > 0, token);
                 expectedSourceBinding ??= sourceBinding;
-                ReadSource sourceReader;
-                if (_copy is not null && file.Length is > 0 and <= 8 * 1024 * 1024 &&
-                    CanPublishPath(source.Folder) && (sourceConnection.Provider == "yandex" && !_copy.UseYandexPipe ||
-                        sourceConnection.Provider == "drive" && file.SourceObjectId is not null))
-                    sourceReader = (location, consume, ct) => ReadSmallAsync(location, sourceConnection, sourceAccess, file, consume, ct);
-                else sourceReader = runner.WithSnapshot(sourceAccess.ReadSnapshot(sourceConnection)).ReadFileAsync;
+                ReadSource sourceReader = prepared is null ? Reader(sourceConnection, sourceAccess, file) :
+                    async (_, consume, ct) =>
+                    {
+                        using var stream = new MemoryStream(prepared, writable: false);
+                        await consume(stream, ct);
+                    };
                 forceRefresh = false;
 
                 if (destination.Provider == "drive")
@@ -186,7 +191,7 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
         var uri = connection.Provider switch
         {
             "drive" => $"{GoogleApi}/about?fields=user(permissionId)",
-            "yandex" => $"{YandexApi}?fields=user.uid",
+            "yandex" => $"{YandexApi}?fields=user.uid,total_space,used_space",
             _ => throw new NotSupportedException("No account identity endpoint for this provider.")
         };
         using var response = await SendAsync(HttpMethod.Get, uri, access, null, token);
@@ -227,6 +232,15 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
         })));
         if (expectedBinding is not null && !binding.Equals(expectedBinding, StringComparison.Ordinal))
             throw new IOException($"Connection '{connection.Name}' account or root changed since review. Review a new migration plan.");
+        if (_copy is not null && connection == _copy.Source && connection.Provider == "yandex" &&
+            metadata.RootElement.TryGetProperty("total_space", out var total) && total.ValueKind == JsonValueKind.Number &&
+            metadata.RootElement.TryGetProperty("used_space", out var used) && used.ValueKind == JsonValueKind.Number &&
+            total.TryGetInt64(out var capacity) && capacity >= 0 && used.TryGetInt64(out var bytes) && bytes > capacity)
+        {
+            // Over-quota accounts can reject download links even while ordinary bound reads work.
+            _copy.UseYandexPipe = true;
+            DriveMover.Application.TransferLimits.SourceStorageRestricted = true;
+        }
         return (access, binding);
     }
 
@@ -810,6 +824,7 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
         var failure = code switch
         {
             401 => RcloneFailure.Authentication,
+            403 when message.Contains("DiskAPIDisabledForOverdraftUserError", StringComparison.Ordinal) => RcloneFailure.Overdraft,
             403 when message.Contains("quota", StringComparison.OrdinalIgnoreCase) || message.Contains("dailyLimit", StringComparison.OrdinalIgnoreCase) => RcloneFailure.Quota,
             403 when message.Contains("rateLimit", StringComparison.OrdinalIgnoreCase) => RcloneFailure.RateLimited,
             403 => RcloneFailure.Authentication,

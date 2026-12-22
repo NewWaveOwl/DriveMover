@@ -5,15 +5,16 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DriveMover.Domain;
+using DriveMover.Application;
 using DriveMover.Engines.Rclone;
 
 namespace DriveMover.Infrastructure;
 
 internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null, long? Cursor = null, int Offset = 0,
-    JobState? State = null, bool Confirmed = false, Guid? AgentProfileId = null, int? BufferMiB = null);
+    JobState? State = null, bool Confirmed = false, Guid? AgentProfileId = null, int? BufferMiB = null, TransferSettings? Tuning = null);
 internal sealed record WorkerResponse(Guid Id = default, JobPage? Page = null, JobSummary? Summary = null,
     MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null, IReadOnlyList<JobTelemetry>? Telemetry = null,
-    string? ErrorCode = null, AgentVerificationReport? AgentReport = null);
+    string? ErrorCode = null, AgentVerificationReport? AgentReport = null, TransferStatus? Tuning = null);
 internal sealed class WorkerMessageTooLargeException() : IOException("Migration metadata exceeds the worker message limit.");
 
 internal static class WorkerProtocol
@@ -105,6 +106,9 @@ public sealed class WorkerClient(string root)
         return new(summary.FilesVerified, summary.BytesVerified, job.Request, receipts,
             summary.BytesCopied, issues, summary.ProviderVerified);
     }
+
+    public async Task<TransferStatus> TuneAsync(Guid id, TransferSettings? settings = null, CancellationToken token = default) =>
+        (await SendAsync(new("tune", id, Tuning: settings), token)).Tuning ?? throw new IOException("Live tuning unavailable.");
 
     public async Task PauseAsync(Guid id, CancellationToken token = default) =>
         await SendAsync(new("pause", id), token);
@@ -275,6 +279,13 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                     store.Save(submitted, recordAttempt: false);
                     PumpQueue(store);
                     return new(submitted.Id);
+                case "tune":
+                    if (_active is not { Tuning: { } tuning } running || running.Current.Id != request.Id ||
+                        running.Current.State != JobState.Running || running.Current.VerifyOnly ||
+                        running.Current.Progress.Phase is MigrationPhase.Verifying or MigrationPhase.Completed)
+                        throw new IOException("Select a running direct cloud copy.");
+                    if (request.Tuning is { } settings) tuning.Configure(settings);
+                    return new(Tuning: tuning.Status);
                 case "pause":
                 case "cancel":
                     if (request.Command == "cancel" && !request.Confirmed)
@@ -484,6 +495,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
     private async Task ExecuteAsync(JobStore store, ActiveJob active)
     {
         var job = active.Current;
+        using var liveSettings = active.Tuning?.Attach();
         var reporter = new InlineProgress(progress =>
         {
             lock (_gate)
@@ -545,7 +557,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             }
             else
             {
-                var blocked = failure is RcloneException { Failure: RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication };
+                var blocked = failure is RcloneException { Failure: RcloneFailure.Overdraft or RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication };
                 current = current with
                 {
                     State = blocked ? JobState.Blocked : JobState.Failed,
@@ -574,6 +586,8 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
     private sealed class ActiveJob(StoredJob job)
     {
         public StoredJob Current { get; set; } = job;
+        public TransferTuning? Tuning { get; } = RemoteLocation.IsRemote(job.Plan.Request.SourcePath) && !job.VerifyOnly
+            ? new TransferTuning(job.Plan.Request) : null;
         // PumpQueue initializes progress from the reviewed plan once before starting the attempt.
         public long ReviewedBytes { get; } = job.Progress.TotalBytes;
         public int ReviewedFiles { get; } = job.Progress.TotalFiles;

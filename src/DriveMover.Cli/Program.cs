@@ -23,7 +23,7 @@ var json = args.Contains("--json");
 args = args.Where(arg => arg != "--json").ToArray();
 void WriteJson<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value, MigrationReports.Json));
 
-if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker")
+if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "tune" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker")
 {
     using var cts = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -100,6 +100,11 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" 
                 var storedPlan = await runtime.Worker.GetPlanAsync(planId, cts.Token);
                 WriteJson(storedPlan);
                 break;
+            case ["tune", var tuningId] when Guid.TryParse(tuningId, out var activeId):
+                WriteJson(await runtime.Worker.TuneAsync(activeId, token: cts.Token)); break;
+            case ["tune", var tuningId, var workers, var rate, "auto" or "fixed"]
+                when Guid.TryParse(tuningId, out var activeId) && int.TryParse(workers, out var concurrency) && int.TryParse(rate, out var apiRate):
+                WriteJson(await runtime.Worker.TuneAsync(activeId, new(concurrency, apiRate, args[4] == "auto"), cts.Token)); break;
             case ["pause", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.PauseAsync(jobId, cts.Token); break;
             case ["resume", var id] when Guid.TryParse(id, out var jobId):
@@ -231,6 +236,7 @@ Console.WriteLine("""
 DriveMover CLI — local and direct cloud migration
   drives
   rclone install [official-release-archive.zip]
+  tune <job-id> [<parallel> <api-requests-per-second> auto|fixed]
   connections list | test <name> | reconnect <name> | disconnect <name>
   connections connect <name> drive <drive.readonly|drive.file|drive>
   connections connect <name> yandex
