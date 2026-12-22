@@ -253,8 +253,8 @@ Options: --buffer MiB --parallel N --budget MiB --bwlimit MiB/s --api-rate N --j
          --include 'glob;glob' --exclude 'glob;glob' --extensions 'jpg;pdf'
          --min-bytes N --max-bytes N --select 'relative;relative'
          --keep-both | --replace-approved
-         --move --engine Automatic|Native|Rclone --zero-local-copies --detach
-Direct cloud endpoints use rclone://name/folder. Ctrl+C detaches the CLI from a submitted worker job.
+         --move --engine Automatic|Native|Rclone|DirectCloud --zero-local-copies --detach
+Direct cloud endpoints use rclone://name/folder or cloud://name/folder. Ctrl+C detaches the CLI from a submitted worker job.
 Replacement approval applies to the reviewed destination. A move requires separate interactive cleanup confirmation.
 """);
 return args.Length == 0 ? 0 : 2;
@@ -309,7 +309,7 @@ static MigrationRequest ParseRequest(string[] args, AppSettings defaults)
             case "--detach": break;
             case "--engine":
                 if (!Enum.TryParse(Value(name), true, out engine) || !Enum.IsDefined(engine))
-                    throw new ArgumentException("Choose Automatic, Native or Rclone.");
+                    throw new ArgumentException("Choose Automatic, Native, Rclone or DirectCloud.");
                 break;
             default: throw new ArgumentException($"Unknown option {name}.");
         }

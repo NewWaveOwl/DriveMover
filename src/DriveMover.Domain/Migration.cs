@@ -1,6 +1,6 @@
 namespace DriveMover.Domain;
 
-public enum EnginePreference { Automatic, Native, Rclone }
+public enum EnginePreference { Automatic, Native, Rclone, DirectCloud }
 public enum MigrationPhase { Scanning, Copying, Verifying, Completed, Paused, Failed, Retrying, Unverified, Blocked, Queued, Pausing, Stopping, Stopped }
 public enum MigrationAction { Copy, MoveAfterVerification }
 public enum ConflictPolicy { VerifyOrFail, KeepBoth, ReplaceApproved }

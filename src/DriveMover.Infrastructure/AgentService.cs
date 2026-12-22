@@ -45,9 +45,11 @@ public sealed class AgentService(AppRuntime runtime, Guid profileId)
             var targetScope = AgentPermissions.RequireScope(profile, request.DestinationPath, true);
             var engine = runtime.Router.Select(request);
             MigrationPlan plan;
-            if (engine.Kind == EnginePreference.Rclone)
+            if (engine.Kind is EnginePreference.Rclone or EnginePreference.DirectCloud)
             {
-                var revision = runtime.Connections.Revision();
+                var revision = engine.Kind == EnginePreference.DirectCloud
+                    ? runtime.CloudAuth.Revision()
+                    : runtime.Connections.Revision();
                 if (sourceScope.ConnectionRevision != revision || targetScope.ConnectionRevision != revision)
                     throw new AgentAccessException("grant_changed", "Cloud connections changed. Grant the reviewed accounts again.");
                 plan = await runtime.PlanAgentBoundAsync(request, sourceScope.AccountBinding!, targetScope.AccountBinding!, token);

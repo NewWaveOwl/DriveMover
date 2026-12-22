@@ -253,6 +253,13 @@
       "drivemover.domain": {
         "type": "Project"
       },
+      "drivemover.engines.cloud": {
+        "type": "Project",
+        "dependencies": {
+          "DriveMover.Application": "[1.0.0, )",
+          "DriveMover.Domain": "[1.0.0, )"
+        }
+      },
       "drivemover.engines.native": {
         "type": "Project",
         "dependencies": {
@@ -273,6 +280,7 @@
         "dependencies": {
           "DriveMover.Application": "[1.0.0, )",
           "DriveMover.Domain": "[1.0.0, )",
+          "DriveMover.Engines.Cloud": "[1.0.0, )",
           "DriveMover.Engines.Native": "[1.0.0, )",
           "DriveMover.Engines.Rclone": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[11.0.1, )",

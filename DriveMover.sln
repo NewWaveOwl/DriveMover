@@ -23,6 +23,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DriveMover.Desktop", "src\D
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DriveMover.Engines.Rclone", "src\DriveMover.Engines.Rclone\DriveMover.Engines.Rclone.csproj", "{383BB5B7-889F-47DD-9E3E-41B669BF14F2}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DriveMover.Engines.Cloud", "src\DriveMover.Engines.Cloud\DriveMover.Engines.Cloud.csproj", "{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -129,6 +131,18 @@ Global
 		{383BB5B7-889F-47DD-9E3E-41B669BF14F2}.Release|x64.Build.0 = Release|Any CPU
 		{383BB5B7-889F-47DD-9E3E-41B669BF14F2}.Release|x86.ActiveCfg = Release|Any CPU
 		{383BB5B7-889F-47DD-9E3E-41B669BF14F2}.Release|x86.Build.0 = Release|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Debug|x64.Build.0 = Debug|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Debug|x86.Build.0 = Debug|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Release|Any CPU.Build.0 = Release|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Release|x64.ActiveCfg = Release|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Release|x64.Build.0 = Release|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Release|x86.ActiveCfg = Release|Any CPU
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -142,5 +156,6 @@ Global
 		{9169D252-6E36-430F-AE4B-E88383A62F31} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{3431D64C-A048-4413-B61E-3A7BA0702029} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{383BB5B7-889F-47DD-9E3E-41B669BF14F2} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{4C79B2A8-5D2E-4A31-9B7F-8C1D6E4A2F10} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

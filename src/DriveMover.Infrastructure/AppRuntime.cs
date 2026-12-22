@@ -1,6 +1,7 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
 using DriveMover.Application;
+using DriveMover.Engines.Cloud;
 using DriveMover.Engines.Native;
 using DriveMover.Engines.Rclone;
 
@@ -10,6 +11,7 @@ public sealed class AppRuntime
 {
     private readonly CloudPublisher _publisher;
     private readonly RcloneTransferEngine _rclone;
+    private readonly NativeCloudTransferEngine _directCloud;
     private AgentStore? _agents;
     public AppRuntime(string? root = null, bool workerProcess = false)
     {
@@ -28,12 +30,15 @@ public sealed class AppRuntime
             catch (IOException) { return null; }
         });
         _rclone = new RcloneTransferEngine(runner, Connections, _publisher);
-        Router = new([new NativeTransferEngine(), _rclone]);
+        CloudAuth = new CloudConnectionsAuthBridge(Connections);
+        _directCloud = new NativeCloudTransferEngine(CloudAuth);
+        Router = new([new NativeTransferEngine(), _rclone, _directCloud]);
     }
 
     public string Root { get; }
     public RcloneProvisioner Provisioner { get; }
     public CloudConnections Connections { get; }
+    public CloudConnectionsAuthBridge CloudAuth { get; }
     public MigrationRouter Router { get; }
     public OwnedProcesses OwnedProcesses { get; }
     public WorkerClient Worker => new(Root);
@@ -45,15 +50,24 @@ public sealed class AppRuntime
     {
         path = AgentPermissions.Normalize(path);
         if (!DriveMover.Domain.RemoteLocation.IsRemote(path)) return Agents.Grant(profileId, new(path, read, write));
+        var remote = DriveMover.Domain.RemoteLocation.Parse(path);
+        if (remote.IsNativeCloud)
+        {
+            using var cloudLease = CloudAuth.AcquireLease();
+            var cloudBinding = await _directCloud.Transport.GetAccountBindingAsync(remote.Name, cancellationToken);
+            return Agents.Grant(profileId, new(path, read, write, cloudBinding, CloudAuth.Revision()));
+        }
         using var lease = Connections.AcquireLease();
-        var connection = await Connections.RequireAsync(DriveMover.Domain.RemoteLocation.Parse(path).Name, cancellationToken);
+        var connection = await Connections.RequireAsync(remote.Name, cancellationToken);
         var binding = await _publisher.GetAccountBindingAsync(connection, cancellationToken);
         return Agents.Grant(profileId, new(path, read, write, binding, Connections.Revision()));
     }
 
     internal Task<DriveMover.Domain.MigrationPlan> PlanAgentBoundAsync(DriveMover.Domain.MigrationRequest request,
         string sourceBinding, string destinationBinding, CancellationToken token) =>
-        _rclone.PlanBoundAsync(request, sourceBinding, destinationBinding, token);
+        Router.Select(request).Kind == DriveMover.Domain.EnginePreference.DirectCloud
+            ? _directCloud.PlanBoundAsync(request, sourceBinding, destinationBinding, token)
+            : _rclone.PlanBoundAsync(request, sourceBinding, destinationBinding, token);
 
     private static void CreatePrivateDirectory(string path)
     {
