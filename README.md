@@ -61,6 +61,8 @@ Connect compatible local agents through [MCP agent integration](docs/mcp.md). Cr
 
 - [GitHub Project board](https://github.com/users/NewWaveOwl/projects/6)
 - [Figma design concepts](https://www.figma.com/design/G42vxoBfoe7dYPscjGQJe2/DriveMover?node-id=1-2)
+- [User guide: installation, modes, OAuth, limits & verification](docs/user-guide.md)
+- [Interruption, crash & failure recovery guide](docs/recovery.md)
 - [Architecture](docs/architecture.md)
 - [Desktop design system](docs/design.md)
 - [Contributing](CONTRIBUTING.md)
