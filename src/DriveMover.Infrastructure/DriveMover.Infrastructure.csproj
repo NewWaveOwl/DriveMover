@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\DriveMover.Application\DriveMover.Application.csproj" />
     <ProjectReference Include="..\DriveMover.Domain\DriveMover.Domain.csproj" />
+    <ProjectReference Include="..\DriveMover.Engines.Cloud\DriveMover.Engines.Cloud.csproj" />
     <ProjectReference Include="..\DriveMover.Engines.Rclone\DriveMover.Engines.Rclone.csproj" />
     <ProjectReference Include="..\DriveMover.Engines.Native\DriveMover.Engines.Native.csproj" />
   </ItemGroup>

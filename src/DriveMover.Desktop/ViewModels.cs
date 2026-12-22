@@ -52,7 +52,9 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string DestinationName { get; } = destinationName;
     public string? AgentName { get; set; }
     public string MigrationName => $"{SourceName} → {DestinationName}" + (AgentName is null ? "" : $" · Agent: {AgentName}");
-    public string Engine => Request.Engine == EnginePreference.Automatic ? (RemoteLocation.IsRemote(Request.SourcePath) ? "Rclone" : "Native") : Request.Engine.ToString();
+    public string Engine => Request.Engine == EnginePreference.Automatic
+        ? (RemoteLocation.IsCloud(Request.SourcePath) ? "DirectCloud" : RemoteLocation.IsRemote(Request.SourcePath) ? "Rclone" : "Native")
+        : Request.Engine.ToString();
     public VerificationSummary? Result { get; set; }
     public IReadOnlyList<PlanIssue> VerificationIssues { get; set; } = [];
     public string? ReviewedPlanSummary { get; set; }

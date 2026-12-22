@@ -32,8 +32,12 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
 
         var sourceRemote = RemoteLocation.IsRemote(request.SourcePath);
         var destinationRemote = RemoteLocation.IsRemote(request.DestinationPath);
+        var sourceCloud = RemoteLocation.IsCloud(request.SourcePath);
+        var destinationCloud = RemoteLocation.IsCloud(request.DestinationPath);
         var requested = request.Engine == EnginePreference.Automatic
-            ? (request.ZeroLocalFileCopies || sourceRemote || destinationRemote ? EnginePreference.Rclone : EnginePreference.Native)
+            ? (sourceCloud || destinationCloud
+                ? EnginePreference.DirectCloud
+                : request.ZeroLocalFileCopies || sourceRemote || destinationRemote ? EnginePreference.Rclone : EnginePreference.Native)
             : request.Engine;
 
         var engine = _engines.FirstOrDefault(e => e.Kind == requested);
@@ -43,10 +47,12 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
         if (request.ZeroLocalFileCopies && !engine.SupportsZeroLocalFileCopies)
             throw new NotSupportedException("Zero Local File Copies requires a direct cloud engine. Mounted drives may cache data.");
 
-        if (requested == EnginePreference.Rclone && (!sourceRemote || !destinationRemote))
+        if (requested == EnginePreference.Rclone && (!RemoteLocation.IsRclone(request.SourcePath) || !RemoteLocation.IsRclone(request.DestinationPath)))
             throw new NotSupportedException("Direct transfers require two named rclone:// cloud endpoints.");
+        if (requested == EnginePreference.DirectCloud && (!sourceRemote || !destinationRemote))
+            throw new NotSupportedException("Direct cloud transfers require two named cloud endpoints.");
         if (requested == EnginePreference.Native && (sourceRemote || destinationRemote))
-            throw new NotSupportedException("Direct cloud endpoints require the Rclone engine.");
+            throw new NotSupportedException("Direct cloud endpoints require a direct cloud engine.");
 
         return engine;
     }
@@ -82,8 +88,9 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
     public static bool UsesDoubleBuffering(MigrationRequest request)
     {
         var parallel = ValidateResources(request);
-        return (request.Engine == EnginePreference.Rclone || request.Engine != EnginePreference.Native && RemoteLocation.IsRemote(request.SourcePath) &&
-            RemoteLocation.IsRemote(request.DestinationPath)) &&
-            2L * request.BufferMiB * parallel <= request.MemoryBudgetMiB;
+        var direct = request.Engine is EnginePreference.Rclone or EnginePreference.DirectCloud ||
+            (request.Engine != EnginePreference.Native && RemoteLocation.IsRemote(request.SourcePath) &&
+                RemoteLocation.IsRemote(request.DestinationPath));
+        return direct && 2L * request.BufferMiB * parallel <= request.MemoryBudgetMiB;
     }
 }

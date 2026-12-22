@@ -4,16 +4,25 @@ namespace DriveMover.Domain;
 public sealed record RemoteLocation(string Name, string Folder)
 {
     public const string Prefix = "rclone://";
-    public static bool IsRemote(string path) => path.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
+    public const string CloudPrefix = "cloud://";
+    public string Scheme { get; init; } = Prefix;
+    public bool IsNativeCloud => Scheme.Equals(CloudPrefix, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsRclone(string path) => path.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);
+    public static bool IsCloud(string path) => path.StartsWith(CloudPrefix, StringComparison.OrdinalIgnoreCase);
+    public static bool IsRemote(string path) => IsRclone(path) || IsCloud(path);
 
     public static RemoteLocation Parse(string path)
     {
-        if (!IsRemote(path)) throw new ArgumentException("Use rclone://remote/folder for a direct cloud endpoint.");
-        var parts = path[Prefix.Length..].Split('/', 2);
+        string scheme;
+        if (IsRclone(path)) scheme = Prefix;
+        else if (IsCloud(path)) scheme = CloudPrefix;
+        else throw new ArgumentException("Use rclone://remote/folder or cloud://remote/folder for a direct cloud endpoint.");
+        var parts = path[scheme.Length..].Split('/', 2);
         if (!ValidName(parts[0])) throw new ArgumentException("Invalid Rclone connection name.");
         var folder = parts.Length == 2 ? parts[1].TrimEnd('/') : "";
         if (folder.Length > 0 && !ValidRelative(folder)) throw new ArgumentException("Invalid remote folder.");
-        return new(parts[0], folder);
+        return new(parts[0], folder) { Scheme = scheme };
     }
 
     public static bool ValidName(string name) => name.Length is > 0 and <= 64 &&
@@ -33,5 +42,5 @@ public sealed record RemoteLocation(string Name, string Folder)
     public string Argument => ValidName(Name) && (Folder.Length == 0 || ValidRelative(Folder))
         ? $"{Name}:{Folder}"
         : throw new ArgumentException("Invalid or ambiguous Rclone connection path.");
-    public override string ToString() => $"{Prefix}{Name}/{Folder}";
+    public override string ToString() => $"{Scheme}{Name}/{Folder}";
 }

@@ -12,8 +12,8 @@ internal sealed class NativeMigrationPlanner
         if (request.ZeroLocalFileCopies)
             throw new NotSupportedException("The native filesystem engine cannot guarantee zero local file copies.");
         var parallel = MigrationRouter.ValidateResources(request);
-        if (request.Engine == EnginePreference.Rclone)
-            throw new NotSupportedException("The native engine cannot execute a Rclone request.");
+        if (request.Engine is EnginePreference.Rclone or EnginePreference.DirectCloud)
+            throw new NotSupportedException("The native engine cannot execute a direct cloud request.");
         if (!Enum.IsDefined(request.Action) || !Enum.IsDefined(request.ConflictPolicy))
             throw new ArgumentException("Unknown migration action or conflict policy.");
         var source = Normalize(request.SourcePath);

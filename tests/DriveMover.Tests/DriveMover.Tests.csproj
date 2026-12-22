@@ -21,6 +21,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\DriveMover.Application\DriveMover.Application.csproj" />
     <ProjectReference Include="..\..\src\DriveMover.Domain\DriveMover.Domain.csproj" />
+    <ProjectReference Include="..\..\src\DriveMover.Engines.Cloud\DriveMover.Engines.Cloud.csproj" />
     <ProjectReference Include="..\..\src\DriveMover.Engines.Native\DriveMover.Engines.Native.csproj" />
     <ProjectReference Include="..\..\src\DriveMover.Infrastructure\DriveMover.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\DriveMover.Desktop\DriveMover.Desktop.csproj" />

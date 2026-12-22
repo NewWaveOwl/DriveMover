@@ -256,4 +256,77 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
         using var stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         await stream.WriteAsync(bytes, token);
     }
+
+    public string? TryGetConfigFingerprint()
+    {
+        if (!File.Exists(configPath)) return null;
+        return ConfigFingerprint();
+    }
+
+    public async Task<string> ReadRawConfigJsonAsync(CancellationToken token = default)
+    {
+        if (!File.Exists(configPath)) return "{}";
+        var info = new FileInfo(configPath);
+        if (info.Length > 0 && !File.ReadLines(configPath).Take(6).Any(line => line.TrimEnd('\r') == "RCLONE_ENCRYPT_V0:"))
+        {
+            var iniJson = ParseDedicatedIniToJson(await File.ReadAllTextAsync(configPath, token));
+            ReadConnections(iniJson);
+            return iniJson;
+        }
+
+        var response = await runner.RunAsync(["config", "dump"], token);
+        response.RequireSuccess();
+        ReadConnections(response.Output);
+        return response.Output;
+    }
+
+    public async Task<string> RefreshAndReadRawConfigJsonAsync(string connectionName, CancellationToken token = default)
+    {
+        var remote = await RequireAsync(connectionName, token);
+        var root = new RemoteLocation(remote.Name, "").Argument;
+        var refreshed = await runner.RunAsync(["about", root, "--json"], token);
+        if (refreshed.Failure is RcloneFailure.Permanent or RcloneFailure.Authentication or RcloneFailure.Missing)
+            refreshed = await runner.RunAsync(["lsjson", root, "--max-depth", "1"], token);
+        refreshed.RequireSuccess();
+        return await ReadRawConfigJsonAsync(token);
+    }
+
+    private static string ParseDedicatedIniToJson(string iniContent)
+    {
+        var sections = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        Dictionary<string, string>? current = null;
+        foreach (var rawLine in iniContent.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line[0] is '#' or ';')
+                continue;
+
+            if (line[0] == '[' && line[^1] == ']')
+            {
+                var sectionName = line[1..^1].Trim();
+                if (!sections.TryGetValue(sectionName, out current))
+                {
+                    current = new Dictionary<string, string>(StringComparer.Ordinal);
+                    sections[sectionName] = current;
+                }
+                else
+                {
+                    throw new IOException("Unsupported connection name or configuration.");
+                }
+                continue;
+            }
+
+            var separator = line.IndexOf('=');
+            if (current is null || separator <= 0)
+                throw new IOException("Unsupported connection name or configuration.");
+
+            var key = line[..separator].Trim();
+            var val = line[(separator + 1)..].Trim();
+            if (val.Length >= 2 && val[0] == '`' && val[^1] == '`')
+                val = val[1..^1];
+            current[key] = val;
+        }
+
+        return JsonSerializer.Serialize(sections);
+    }
 }

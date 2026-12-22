@@ -325,8 +325,16 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             var response = agents.WithApprovedPlan(profileId, request.Id, (profile, reviewed) =>
             {
                 _router.Select(reviewed.Plan.Request);
-                if (reviewed.Plan.ConnectionRevision is { } revision && revision != runtime.Connections.Revision())
+                if (reviewed.Plan.ConnectionRevision is { } revision)
+            {
+                var currentRevision = reviewed.Plan.Request.Engine == EnginePreference.DirectCloud ||
+                    RemoteLocation.IsCloud(reviewed.Plan.Request.SourcePath) ||
+                    RemoteLocation.IsCloud(reviewed.Plan.Request.DestinationPath)
+                    ? runtime.CloudAuth.Revision()
+                    : runtime.Connections.Revision();
+                if (revision != currentRevision)
                     throw new AgentAccessException("plan_stale", "Cloud connections changed. Review a new plan.");
+            }
                 store.Save(new(request.Id, reviewed.Plan, JobState.Queued, QueuedProgress(reviewed.Plan),
                     AgentProfileId: profile.Id, AgentRevision: profile.Revision, AgentName: profile.Name), recordAttempt: false);
                 return new WorkerResponse(request.Id);
@@ -557,7 +565,8 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             }
             else
             {
-                var blocked = failure is RcloneException { Failure: RcloneFailure.Overdraft or RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication };
+                var blocked = failure is RcloneException { Failure: RcloneFailure.Overdraft or RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication }
+                    or DriveMover.Engines.Cloud.CloudTransportException { IsBlocking: true };
                 current = current with
                 {
                     State = blocked ? JobState.Blocked : JobState.Failed,
