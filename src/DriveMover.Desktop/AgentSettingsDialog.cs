@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
@@ -41,6 +42,16 @@ public sealed class AgentSettingsDialog : Window
         Width = 820; Height = 850; MinWidth = 520; MinHeight = 440;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var connections = new ComboBox { ItemsSource = paths, PlaceholderText = "Choose a connection root", HorizontalAlignment = HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(_profiles, "Local agent profile");
+        AutomationProperties.SetName(_name, "New agent profile name");
+        AutomationProperties.SetName(connections, "Detected connection roots");
+        AutomationProperties.SetName(_path, "Approved root folder or cloud path");
+        AutomationProperties.SetName(_read, "Grant read permission");
+        AutomationProperties.SetName(_write, "Grant write permission");
+        AutomationProperties.SetName(_grants, "Granted root permissions");
+        AutomationProperties.SetName(_plans, "Agent migration plans awaiting review");
+        AutomationProperties.SetName(_client, "MCP client format");
+        AutomationProperties.SetName(_configuration, "Generated MCP client configuration");
         connections.SelectionChanged += (_, _) => { if (connections.SelectedItem is string path) _path.Text = path; };
         _profiles.SelectionChanged += (_, _) => RefreshDetails();
         _client.SelectionChanged += (_, _) => RenderConfiguration();
@@ -71,12 +82,15 @@ public sealed class AgentSettingsDialog : Window
         _panel.Children.Add(Label("Copy the local launch configuration into your client. Previously submitted jobs remain available in DriveMover after access is revoked."));
         _panel.Children.Add(_client);
         _panel.Children.Add(_configuration);
+        var closeDialog = new Button { Content = "Close", Classes = { "outline" }, IsCancel = true };
+        AutomationProperties.SetName(closeDialog, "Close agent integration settings");
+        closeDialog.Click += (_, _) => Close();
         _panel.Children.Add(Row(Action("Copy configuration", async () =>
         {
             if (!string.IsNullOrEmpty(_configuration.Text) && Clipboard is { } clipboard)
                 await clipboard.SetTextAsync(_configuration.Text);
             _status.Text = "Configuration copied.";
-        }), Action("Test MCP connection", SmokeAsync)));
+        }), Action("Test MCP connection", SmokeAsync), closeDialog));
         _panel.Children.Add(_status);
         Content = new ScrollViewer { Content = _panel };
         Closed += (_, _) => _closed.Cancel();
@@ -214,7 +228,9 @@ public sealed class AgentSettingsDialog : Window
         } };
         var approve = new Button { Content = "Approve exact plan", Classes = { "primary" }, IsEnabled = plan.CanStart && !reviewed.Header.Approved &&
             RequireProfile().Enabled && reviewed.Header.Revision == RequireProfile().Revision && reviewed.Header.ExpiresAt > DateTimeOffset.UtcNow };
-        var close = new Button { Content = "Close" };
+        ToolTip.SetTip(approve, approve.IsEnabled ? "Approve this exact immutable migration plan."
+            : "Plan cannot be approved (profile disabled, plan expired/stale, already approved, or has blocking issues).");
+        var close = new Button { Content = "Close", Classes = { "outline" }, IsCancel = true };
         approve.Click += (_, _) => dialog.Close(true);
         close.Click += (_, _) => dialog.Close(false);
         var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Margin = new Thickness(20), RowSpacing = 12 };
@@ -227,8 +243,16 @@ public sealed class AgentSettingsDialog : Window
     private async Task AuditAsync()
     {
         var entries = _runtime.Agents.ListAudit(RequireProfile().Id);
-        var window = new Window { Title = "Agent audit", Width = 740, Height = 480, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Content = new ListBox { ItemsSource = entries.Select(entry => $"{entry.At.ToLocalTime():g} · {entry.Operation} · {entry.Outcome} · {entry.ReferenceId}").ToArray() } };
+        var auditList = new ListBox { ItemsSource = entries.Select(entry => $"{entry.At.ToLocalTime():g} · {entry.Operation} · {entry.Outcome} · {entry.ReferenceId}").ToArray() };
+        AutomationProperties.SetName(auditList, "Agent audit log entries");
+        var closeAudit = new Button { Content = "Close", Classes = { "outline" }, IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var layout = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), Margin = new Thickness(16), RowSpacing = 10 };
+        Grid.SetRow(closeAudit, 1);
+        layout.Children.Add(auditList);
+        layout.Children.Add(closeAudit);
+        var window = new Window { Title = "Agent audit", Width = 740, Height = 480, MinWidth = 480, MinHeight = 320,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = layout };
+        closeAudit.Click += (_, _) => window.Close();
         await window.ShowDialog(this);
     }
 }

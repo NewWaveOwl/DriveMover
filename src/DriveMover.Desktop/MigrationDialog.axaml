@@ -1,85 +1,126 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="DriveMover.Desktop.MigrationDialog"
-        Title="Create a migration" Width="1120" Height="760" MinWidth="820" MinHeight="560"
+        Title="Create a migration" Width="1120" Height="760" MinWidth="680" MinHeight="480"
         WindowStartupLocation="CenterOwner">
-  <Grid Margin="24" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="16">
-    <Grid ColumnDefinitions="*,Auto">
+  <Grid Margin="20" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="14">
+    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
       <StackPanel Spacing="6">
-        <TextBlock Text="Create a migration" FontSize="28"/>
+        <TextBlock Text="Create a migration" FontSize="28" TextWrapping="Wrap"/>
         <TextBlock Classes="muted" Text="Configure the route and review a dry-run plan before starting." TextWrapping="Wrap"/>
       </StackPanel>
-      <TextBlock Grid.Column="1" Classes="caption" Text="Source files preserved by default"/>
+      <TextBlock Grid.Column="1" Classes="caption" Text="Source files preserved by default" TextWrapping="Wrap"/>
     </Grid>
     <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="14">
-      <Border Classes="card" Padding="18">
+      <Border Classes="card" Padding="16">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel x:Name="ConfigPanel" Spacing="12">
             <TextBlock Classes="section" Text="Source and destination"/>
             <TextBlock Classes="caption" Text="For direct cloud folders, enter rclone://connection/folder. A destination folder can be new." TextWrapping="Wrap" />
             <TextBlock Text="Source file or folder"/>
-            <ComboBox x:Name="SourceRemoteBox" PlaceholderText="Choose a detected source" HorizontalAlignment="Stretch" IsVisible="False"/>
-            <Grid ColumnDefinitions="*,80,72" ColumnSpacing="6">
-              <TextBox x:Name="SourceBox" PlaceholderText="Existing source path"/>
-              <Button Grid.Column="1" Classes="outline" Content="Folder" Click="BrowseSourceClick"/>
-              <Button Grid.Column="2" Classes="outline" Content="File" Click="BrowseFileClick"/>
+            <ComboBox x:Name="SourceRemoteBox" PlaceholderText="Choose a detected source" HorizontalAlignment="Stretch" IsVisible="False"
+                      AutomationProperties.Name="Detected source connection"/>
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+              <TextBox x:Name="SourceBox" PlaceholderText="Existing source path"
+                       AutomationProperties.Name="Source file or folder path"/>
+              <Button Grid.Column="1" Classes="outline" Content="Folder" Click="BrowseSourceClick"
+                      AutomationProperties.Name="Browse source folder"/>
+              <Button Grid.Column="2" Classes="outline" Content="File" Click="BrowseFileClick"
+                      AutomationProperties.Name="Browse source file"/>
             </Grid>
             <TextBlock x:Name="SelectionText" Classes="caption" TextWrapping="Wrap"/>
             <TextBlock Text="Destination folder"/>
-            <ComboBox x:Name="DestinationRemoteBox" PlaceholderText="Choose a detected destination" HorizontalAlignment="Stretch" IsVisible="False"/>
-            <Grid ColumnDefinitions="*,90" ColumnSpacing="6">
-              <TextBox x:Name="DestinationBox" PlaceholderText="Existing destination folder"/>
-              <Button Grid.Column="1" Classes="outline" Content="Browse" Click="BrowseDestinationClick"/>
+            <ComboBox x:Name="DestinationRemoteBox" PlaceholderText="Choose a detected destination" HorizontalAlignment="Stretch" IsVisible="False"
+                      AutomationProperties.Name="Detected destination connection"/>
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+              <TextBox x:Name="DestinationBox" PlaceholderText="Existing destination folder"
+                       AutomationProperties.Name="Destination folder path"/>
+              <Button Grid.Column="1" Classes="outline" Content="Browse" Click="BrowseDestinationClick"
+                      AutomationProperties.Name="Browse destination folder"/>
             </Grid>
             <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
-              <StackPanel Spacing="5"><TextBlock Text="Transfer engine"/><ComboBox x:Name="EngineBox" HorizontalAlignment="Stretch"/></StackPanel>
-              <StackPanel Grid.Column="1" Spacing="5"><TextBlock Text="Operation"/><ComboBox x:Name="ActionBox" HorizontalAlignment="Stretch"/></StackPanel>
+              <StackPanel Spacing="5">
+                <TextBlock Text="Transfer engine"/>
+                <ComboBox x:Name="EngineBox" HorizontalAlignment="Stretch" AutomationProperties.Name="Transfer engine"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Spacing="5">
+                <TextBlock Text="Operation"/>
+                <ComboBox x:Name="ActionBox" HorizontalAlignment="Stretch" AutomationProperties.Name="Migration operation"/>
+              </StackPanel>
             </Grid>
             <Border Background="{StaticResource SidebarBrush}" CornerRadius="8" Padding="10">
               <StackPanel Spacing="5">
-                <CheckBox x:Name="ZeroBox" Content="Zero Local File Copies"/>
+                <CheckBox x:Name="ZeroBox" Content="Zero Local File Copies"
+                          AutomationProperties.Name="Zero Local File Copies"
+                          AutomationProperties.HelpText="Require direct cloud streaming without local file staging"/>
                 <TextBlock Classes="caption" Text="Direct cloud required. Native and mounted paths may cache data locally." TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
             <Grid ColumnDefinitions="*,*,*" ColumnSpacing="8">
-              <StackPanel Spacing="5"><TextBlock Text="Buffer (MiB)"/><ComboBox x:Name="BufferBox" HorizontalAlignment="Stretch"/></StackPanel>
-              <StackPanel Grid.Column="1" Spacing="5"><TextBlock Text="Parallel files"/><ComboBox x:Name="ParallelBox" HorizontalAlignment="Stretch"/></StackPanel>
-              <StackPanel Grid.Column="2" Spacing="5"><TextBlock Text="Budget (MiB)"/><ComboBox x:Name="BudgetBox" HorizontalAlignment="Stretch"/></StackPanel>
+              <StackPanel Spacing="5">
+                <TextBlock Text="Buffer (MiB)" TextWrapping="Wrap"/>
+                <ComboBox x:Name="BufferBox" HorizontalAlignment="Stretch" AutomationProperties.Name="Buffer size in MiB"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Spacing="5">
+                <TextBlock Text="Parallel files" TextWrapping="Wrap"/>
+                <ComboBox x:Name="ParallelBox" HorizontalAlignment="Stretch" AutomationProperties.Name="Parallel files"/>
+              </StackPanel>
+              <StackPanel Grid.Column="2" Spacing="5">
+                <TextBlock Text="Budget (MiB)" TextWrapping="Wrap"/>
+                <ComboBox x:Name="BudgetBox" HorizontalAlignment="Stretch" AutomationProperties.Name="Payload RAM budget in MiB"/>
+              </StackPanel>
             </Grid>
             <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
-              <StackPanel Spacing="5"><TextBlock Text="Bandwidth cap (MiB/s)"/><TextBox x:Name="BandwidthBox" PlaceholderText="0 = unlimited"/></StackPanel>
-              <StackPanel Grid.Column="1" Spacing="5"><TextBlock Text="API request cap (per second)"/><TextBox x:Name="ApiRateBox" PlaceholderText="0 = unlimited"/></StackPanel>
+              <StackPanel Spacing="5">
+                <TextBlock Text="Bandwidth cap (MiB/s)" TextWrapping="Wrap"/>
+                <TextBox x:Name="BandwidthBox" PlaceholderText="0 = unlimited" AutomationProperties.Name="Bandwidth cap in MiB per second"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Spacing="5">
+                <TextBlock Text="API request cap (per second)" TextWrapping="Wrap"/>
+                <TextBox x:Name="ApiRateBox" PlaceholderText="0 = unlimited" AutomationProperties.Name="API request cap per second"/>
+              </StackPanel>
             </Grid>
             <TextBlock Classes="caption" Text="Direct cloud supports verified copy between Google Drive and Yandex Disk. Native routes provide filesystem conflict and move-intent policies." TextWrapping="Wrap"/>
             <TextBlock Text="Existing destination files"/>
-            <ComboBox x:Name="ConflictBox" HorizontalAlignment="Stretch"/>
+            <ComboBox x:Name="ConflictBox" HorizontalAlignment="Stretch" AutomationProperties.Name="Existing destination files conflict policy"/>
             <TextBlock Classes="section" Text="File filters"/>
-            <TextBox x:Name="IncludeBox" PlaceholderText="Include globs, separated by ; (optional)"/>
-            <TextBox x:Name="ExcludeBox" PlaceholderText="Exclude globs, separated by ; (optional)"/>
-            <TextBox x:Name="ExtensionsBox" PlaceholderText="Extensions: jpg;pdf (optional)"/>
+            <TextBox x:Name="IncludeBox" PlaceholderText="Include globs, separated by ; (optional)"
+                     AutomationProperties.Name="Include file glob patterns"/>
+            <TextBox x:Name="ExcludeBox" PlaceholderText="Exclude globs, separated by ; (optional)"
+                     AutomationProperties.Name="Exclude file glob patterns"/>
+            <TextBox x:Name="ExtensionsBox" PlaceholderText="Extensions: jpg;pdf (optional)"
+                     AutomationProperties.Name="Allowed file extensions"/>
             <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
-              <TextBox x:Name="MinBox" PlaceholderText="Min size in bytes"/>
-              <TextBox Grid.Column="1" x:Name="MaxBox" PlaceholderText="Max size in bytes"/>
+              <TextBox x:Name="MinBox" PlaceholderText="Min size in bytes" AutomationProperties.Name="Minimum file size in bytes"/>
+              <TextBox Grid.Column="1" x:Name="MaxBox" PlaceholderText="Max size in bytes" AutomationProperties.Name="Maximum file size in bytes"/>
             </Grid>
           </StackPanel>
         </ScrollViewer>
       </Border>
-      <Border Grid.Column="1" Classes="card" Padding="18">
+      <Border Grid.Column="1" Classes="card" Padding="16">
         <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="12">
-          <TextBlock Classes="section" Text="Preflight and migration plan"/>
+          <TextBlock Classes="section" Text="Preflight and migration plan" TextWrapping="Wrap"/>
           <TextBlock Grid.Row="1" x:Name="PlanSummary" Text="Run a dry run to inspect files, capacity, conflicts and effective memory limits." TextWrapping="Wrap"/>
           <TextBlock Grid.Row="2" x:Name="PlanIssues" Classes="caption" TextWrapping="Wrap"/>
-          <ListBox Grid.Row="3" x:Name="PlanEntries" FontSize="12" ScrollViewer.HorizontalScrollBarVisibility="Auto"/>
-          <CheckBox Grid.Row="4" x:Name="ApproveReplacementBox" Content="I approve replacing the listed different destination files." IsVisible="False" />
+          <ListBox Grid.Row="3" x:Name="PlanEntries" FontSize="12" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   AutomationProperties.Name="Reviewed dry-run plan entries and issues"/>
+          <CheckBox Grid.Row="4" x:Name="ApproveReplacementBox" Content="I approve replacing the listed different destination files." IsVisible="False"
+                    AutomationProperties.Name="Approve replacing listed different destination files" />
         </Grid>
       </Border>
     </Grid>
     <TextBlock Grid.Row="2" x:Name="ErrorText" Foreground="{StaticResource WarningTextBrush}" FontSize="13" TextWrapping="Wrap"/>
-    <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="10">
+    <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="10">
       <TextBlock Classes="caption" Text="Dry run does not create destination files. Move intent requires a separate cleanup confirmation." TextWrapping="Wrap"/>
-      <Button Grid.Column="1" Classes="outline" Content="Cancel" Click="CancelClick" Width="100"/>
-      <Button Grid.Column="2" x:Name="PlanButton" Classes="outline" Content="Review plan" Click="PlanClick" Width="160"/>
-      <Button Grid.Column="3" x:Name="StartButton" Classes="primary" Content="Start verified copy" Click="StartClick" Width="210" IsEnabled="False"/>
+      <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button Classes="outline" Content="Cancel" Click="CancelClick" IsCancel="True" MinWidth="92" Margin="0,0,8,4"
+                AutomationProperties.Name="Cancel migration dialog"/>
+        <Button x:Name="PlanButton" Classes="outline" Content="Review plan" Click="PlanClick" MinWidth="136" Margin="0,0,8,4"
+                AutomationProperties.Name="Run dry-run plan review"/>
+        <Button x:Name="StartButton" Classes="primary" Content="Start verified copy" Click="StartClick" MinWidth="186" Margin="0,0,0,4" IsEnabled="False"
+                AutomationProperties.Name="Start verified copy"
+                ToolTip.Tip="Review a conflict-free migration plan before starting."/>
+      </WrapPanel>
     </Grid>
   </Grid>
 </Window>

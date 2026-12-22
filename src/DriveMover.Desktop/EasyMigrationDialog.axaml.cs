@@ -73,12 +73,23 @@ public partial class EasyMigrationDialog : Window
         StepTitle.Text = new[] { "Choose your source", "Choose your destination", "Choose what to copy", "Review your migration" }[_step];
         StepProgress.Value = _step + 1;
         BackButton.IsEnabled = _step > 0 && _reviewCancellation is null;
+        ToolTip.SetTip(BackButton, _reviewCancellation is not null ? "Wait for plan review to finish."
+            : _step == 0 ? "Already on the first step." : "Return to the previous step.");
         NextButton.Content = _step == 3 ? "Start verified copy" : _step == 2 ? "Review plan" : "Next";
         NextButton.IsEnabled = _reviewCancellation is null && (_step != 3 || _plan?.CanStart == true);
+        UpdateNextTooltip();
         AddLocalFolder.IsVisible = !RemoteLocation.IsRemote(SourcePath.Text ?? "");
         ErrorText.Text = "";
         if (_step == 0) SourcePath.Focus();
         if (_step == 1) DestinationPath.Focus();
+    }
+
+    private void UpdateNextTooltip()
+    {
+        var tip = _reviewCancellation is not null ? "Plan review is currently in progress."
+            : _step == 3 && _plan?.CanStart != true ? "Resolve blocking issues or conflicts before starting."
+            : NextButton.Content?.ToString();
+        ToolTip.SetTip(NextButton, tip);
     }
 
     private async void NextClick(object? sender, RoutedEventArgs e)
@@ -175,6 +186,7 @@ public partial class EasyMigrationDialog : Window
             BackButton.IsEnabled = true;
             ReviewAgain.IsEnabled = true;
             NextButton.IsEnabled = _plan?.CanStart == true;
+            UpdateNextTooltip();
         }
     }
 

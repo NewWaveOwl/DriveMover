@@ -4,23 +4,30 @@
   <Border Classes="card" Padding="14">
     <Grid RowDefinitions="Auto,Auto,Auto,*,Auto,Auto" RowSpacing="10">
       <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-        <TextBlock Text="{Binding Title}" FontSize="18" />
-        <Button Grid.Column="1" Classes="outline" Content="Up" Click="UpClick" IsEnabled="{Binding CanGoUp}" MinWidth="54"/>
-        <Button Grid.Column="2" Classes="outline" Content="Choose folder" Click="ChooseClick"/>
+        <TextBlock Text="{Binding Title}" FontSize="18" TextTrimming="CharacterEllipsis" />
+        <Button Grid.Column="1" Classes="outline" Content="Up" Click="UpClick" IsEnabled="{Binding CanGoUp}" MinWidth="54"
+                AutomationProperties.Name="Go to parent folder"
+                ToolTip.Tip="Navigate to parent folder (disabled at drive or root folder)"/>
+        <Button Grid.Column="2" Classes="outline" Content="Choose folder" Click="ChooseClick"
+                AutomationProperties.Name="Choose explorer root folder"/>
       </Grid>
       <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
         <ItemsControl ItemsSource="{Binding Breadcrumbs}">
           <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="2"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
           <ItemsControl.ItemTemplate>
             <DataTemplate>
-              <Button Classes="link" Content="{Binding Name}" Tag="{Binding Path}" ToolTip.Tip="{Binding Path}" Click="BreadcrumbClick"/>
+              <Button Classes="link" Content="{Binding Name}" Tag="{Binding Path}" ToolTip.Tip="{Binding Path}" Click="BreadcrumbClick"
+                      AutomationProperties.Name="{Binding Name}"/>
             </DataTemplate>
           </ItemsControl.ItemTemplate>
         </ItemsControl>
       </ScrollViewer>
       <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-        <TextBox PlaceholderText="Search this folder" Text="{Binding Search, Mode=TwoWay}" />
-        <Button Grid.Column="1" Classes="outline" Content="Refresh" Click="RefreshClick" IsEnabled="{Binding HasFolder}"/>
+        <TextBox PlaceholderText="Search this folder" Text="{Binding Search, Mode=TwoWay}"
+                 AutomationProperties.Name="Search current folder"/>
+        <Button Grid.Column="1" Classes="outline" Content="Refresh" Click="RefreshClick" IsEnabled="{Binding HasFolder}"
+                AutomationProperties.Name="Refresh current folder"
+                ToolTip.Tip="Reload entries in the selected folder"/>
       </Grid>
       <Grid Grid.Row="3" RowDefinitions="Auto,*">
         <Border Background="{StaticResource SubtleBrush}" CornerRadius="6" Padding="8">
@@ -30,7 +37,7 @@
             <TextBlock Grid.Column="3" Text="Size" Classes="caption"/>
           </Grid>
         </Border>
-        <ScrollViewer Grid.Row="1" Height="278" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer Grid.Row="1" MinHeight="160" MaxHeight="340" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
           <ItemsControl ItemsSource="{Binding Entries}">
             <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="3"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
             <ItemsControl.ItemTemplate>
@@ -57,16 +64,23 @@
       </Grid>
       <StackPanel Grid.Row="4" Spacing="8">
         <WrapPanel Orientation="Horizontal">
-          <Button Classes="outline" Content="Select visible" Click="SelectClick" Margin="0,0,6,6" />
-          <Button Classes="outline" Content="Clear visible" Click="ClearClick" Margin="0,0,6,6" />
-          <Button Classes="outline" Content="Estimate" Click="EstimateClick" Margin="0,0,6,6" />
-          <Button Classes="link" Content="Show more" Click="MoreClick" IsVisible="{Binding HasMore}"/>
+          <Button Classes="outline" Content="Select visible" Click="SelectClick" Margin="0,0,6,6"
+                  AutomationProperties.Name="Select visible supported entries" />
+          <Button Classes="outline" Content="Clear visible" Click="ClearClick" Margin="0,0,6,6"
+                  AutomationProperties.Name="Clear selection for visible entries" />
+          <Button Classes="outline" Content="Estimate" Click="EstimateClick" Margin="0,0,6,6"
+                  AutomationProperties.Name="Estimate selected size" />
+          <Button Classes="link" Content="Show more" Click="MoreClick" IsVisible="{Binding HasMore}"
+                  AutomationProperties.Name="Load more folder entries"/>
         </WrapPanel>
         <TextBlock Text="{Binding Summary}" Classes="caption" TextWrapping="Wrap"/>
       </StackPanel>
       <Grid Grid.Row="5" ColumnDefinitions="*,Auto" ColumnSpacing="8" IsVisible="{Binding CanCreateFolder}">
-        <TextBox PlaceholderText="New folder name" Text="{Binding FolderName, Mode=TwoWay}"/>
-        <Button Grid.Column="1" Classes="outline" Content="+ Folder" Click="CreateClick" IsEnabled="{Binding HasFolder}"/>
+        <TextBox PlaceholderText="New folder name" Text="{Binding FolderName, Mode=TwoWay}"
+                 AutomationProperties.Name="New folder name"/>
+        <Button Grid.Column="1" Classes="outline" Content="+ Folder" Click="CreateClick" IsEnabled="{Binding HasFolder}"
+                AutomationProperties.Name="Create new folder"
+                ToolTip.Tip="Create a new subfolder inside the open destination folder"/>
       </Grid>
     </Grid>
   </Border>

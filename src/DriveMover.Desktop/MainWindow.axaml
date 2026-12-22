@@ -2,7 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="using:DriveMover.Desktop"
         x:Class="DriveMover.Desktop.MainWindow"
-        Title="DriveMover" Width="1440" Height="900" MinWidth="1024" MinHeight="720"
+        Title="DriveMover" Width="1440" Height="900" MinWidth="860" MinHeight="520"
         WindowDecorations="None">
   <Grid RowDefinitions="44,*,38">
     <Border Grid.Row="0" Background="{StaticResource PanelBrush}">
@@ -13,18 +13,20 @@
           <TextBlock Classes="muted" FontSize="12" Text="{Binding Page, StringFormat='/ {0}'}" />
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,16,0">
-          <Button Classes="outline" Classes.mode-selected="{Binding EasyMode}" Content="Easy" Click="EasyModeClick" MinHeight="30" Padding="12,3" AutomationProperties.Name="Easy mode" />
-          <Button Classes="outline" Classes.mode-selected="{Binding ProMode}" Content="Pro" Click="ProModeClick" MinHeight="30" Padding="12,3" AutomationProperties.Name="Pro mode" />
+          <Button Classes="outline" Classes.mode-selected="{Binding EasyMode}" Content="Easy" Click="EasyModeClick" MinHeight="30" Padding="12,3"
+                  AutomationProperties.Name="Easy mode" ToolTip.Tip="Switch to guided Easy mode (Ctrl+Shift+E)" />
+          <Button Classes="outline" Classes.mode-selected="{Binding ProMode}" Content="Pro" Click="ProModeClick" MinHeight="30" Padding="12,3"
+                  AutomationProperties.Name="Pro mode" ToolTip.Tip="Switch to Pro Command Center mode (Ctrl+Shift+P)" />
         </StackPanel>
         <StackPanel Grid.Column="2" Orientation="Horizontal">
-          <Button Classes="chrome" AutomationProperties.Name="Minimize" Click="MinimizeClick">—</Button>
-          <Button Classes="chrome" AutomationProperties.Name="Maximize or restore" Click="MaximizeClick">□</Button>
-          <Button Classes="chrome" AutomationProperties.Name="Close" Click="CloseClick">×</Button>
+          <Button Classes="chrome" AutomationProperties.Name="Minimize window" ToolTip.Tip="Minimize" Click="MinimizeClick">—</Button>
+          <Button Classes="chrome" AutomationProperties.Name="Maximize or restore window" ToolTip.Tip="Maximize or restore" Click="MaximizeClick">□</Button>
+          <Button Classes="chrome" AutomationProperties.Name="Close window" ToolTip.Tip="Close" Click="CloseClick">×</Button>
         </StackPanel>
       </Grid>
     </Border>
 
-    <Grid Grid.Row="1" ColumnDefinitions="232,*">
+    <Grid Grid.Row="1" ColumnDefinitions="224,*">
       <Border Grid.Column="0" Background="{StaticResource SidebarBrush}">
         <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="16" Spacing="8">
@@ -33,7 +35,8 @@
               <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
               <ItemsControl.ItemTemplate>
                 <DataTemplate>
-                  <Button Classes="nav" Classes.active="{Binding IsActive}" Tag="{Binding Title}" Click="NavigateClick" Content="{Binding Title}" />
+                  <Button Classes="nav" Classes.active="{Binding IsActive}" Tag="{Binding Title}" Click="NavigateClick" Content="{Binding Title}"
+                          AutomationProperties.Name="{Binding Title}" />
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
@@ -58,44 +61,51 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
-            <Button Classes="outline" HorizontalAlignment="Stretch" Content="Add connection" Click="AddConnectionClick" IsEnabled="{Binding !Preview}"/>
+            <Button Classes="outline" HorizontalAlignment="Stretch" Content="Add connection" Click="AddConnectionClick" IsEnabled="{Binding !Preview}"
+                    AutomationProperties.Name="Add folder connection"
+                    ToolTip.Tip="Add a mounted drive or local folder (disabled in preview mode)"/>
           </StackPanel>
         </ScrollViewer>
       </Border>
       <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="26" Spacing="14">
+        <StackPanel Margin="22" Spacing="14">
           <StackPanel IsVisible="{Binding ShowEasyDashboard}" Spacing="20">
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
               <StackPanel Spacing="7">
-                <TextBlock Text="{Binding Page}" FontSize="32"/>
-                <TextBlock Classes="muted" Text="Copy your files safely, step by step."/>
+                <TextBlock Text="{Binding Page}" FontSize="32" TextWrapping="Wrap"/>
+                <TextBlock Classes="muted" Text="Copy your files safely, step by step." TextWrapping="Wrap"/>
               </StackPanel>
-              <Button Grid.Column="1" Classes="primary" Content="+ New migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}"/>
+              <Button Grid.Column="1" Classes="primary" Content="+ New migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}"
+                      AutomationProperties.Name="Create new migration"
+                      ToolTip.Tip="Open guided migration wizard (Ctrl+N)"/>
             </Grid>
-            <Border Classes="card" Padding="26" IsVisible="{Binding !HasCurrentJob}">
+            <Border Classes="card" Padding="24" IsVisible="{Binding !HasCurrentJob}">
               <StackPanel Spacing="14">
                 <TextBlock Text="Ready to copy your files?" FontSize="24" TextWrapping="Wrap"/>
                 <TextBlock Text="Choose a source, choose a destination, select your files and review the copy." Classes="muted" TextWrapping="Wrap"/>
-                <Button Classes="primary" HorizontalAlignment="Left" Content="Start a migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}"/>
+                <Button Classes="primary" HorizontalAlignment="Left" Content="Start a migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}"
+                        AutomationProperties.Name="Start a guided migration"
+                        ToolTip.Tip="Launch the step-by-step migration wizard (Ctrl+N)"/>
               </StackPanel>
             </Border>
-            <Border Classes="card" Padding="24" IsVisible="{Binding HasCurrentJob}">
+            <Border Classes="card" Padding="22" IsVisible="{Binding HasCurrentJob}">
               <StackPanel Spacing="16">
-                <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Classes="section" Text="Migration progress"/>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock Classes="section" Text="Migration progress" TextWrapping="Wrap"/>
                   <Border Grid.Column="1" Classes="status" Classes.failed="{Binding CurrentFailed}">
                     <TextBlock Text="{Binding MigrationStatus}" HorizontalAlignment="Center"/>
                   </Border>
                 </Grid>
                 <TextBlock Text="{Binding SourceName, StringFormat='From {0}'}" FontSize="16" TextWrapping="Wrap"/>
                 <TextBlock Text="{Binding DestinationName, StringFormat='To {0}'}" FontSize="16" TextWrapping="Wrap"/>
-                <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Text="{Binding ProgressLabel}" FontSize="34" Foreground="{StaticResource PurpleBrush}"/>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock Text="{Binding ProgressLabel}" FontSize="32" Foreground="{StaticResource PurpleBrush}"/>
                   <TextBlock Grid.Column="1" Text="{Binding ProgressAmount}" FontSize="16"/>
                 </Grid>
-                <ProgressBar Classes="migration" Value="{Binding ProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100" />
-                <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Text="{Binding FileCount}" />
+                <ProgressBar Classes="migration" Value="{Binding ProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"
+                             AutomationProperties.Name="Current migration progress" />
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock Text="{Binding FileCount}" TextWrapping="Wrap" />
                   <TextBlock Grid.Column="1" Classes="caption" Text="{Binding TransferEstimate}"/>
                 </Grid>
                 <TextBlock Classes="caption" IsVisible="{Binding InspectionTimingVisible}" Text="{Binding InspectionTimingText}" TextWrapping="Wrap"/>
@@ -109,13 +119,21 @@
                   </StackPanel>
                 </Border>
                 <WrapPanel Orientation="Horizontal">
-                  <Button Classes="lime" Content="{Binding ActionLabel}" Click="CurrentActionClick" IsVisible="{Binding CurrentHasTransferAction}" IsEnabled="{Binding CurrentCanAct}" Margin="0,0,8,8"/>
-                  <Button Classes="outline" Content="Stop" Click="CurrentStopClick" IsVisible="{Binding CurrentCanStop}" Margin="0,0,8,8"/>
-                  <Button Classes="outline" Content="Details" Click="DetailsClick" Margin="0,0,8,8"/>
-                  <Button Classes="outline" Content="Open destination" Click="OpenDestinationClick" IsVisible="{Binding CanOpenDestination}" Margin="0,0,8,8"/>
-                  <Button Classes="outline" Content="Copy destination path" Click="CopyDestinationClick" Margin="0,0,8,8"/>
+                  <Button Classes="lime" Content="{Binding ActionLabel}" Click="CurrentActionClick" IsVisible="{Binding CurrentHasTransferAction}" IsEnabled="{Binding CurrentCanAct}" Margin="0,0,8,8"
+                          AutomationProperties.Name="{Binding ActionLabel}"
+                          ToolTip.Tip="Pause, resume or retry the current migration"/>
+                  <Button Classes="outline" Content="Stop" Click="CurrentStopClick" IsVisible="{Binding CurrentCanStop}" Margin="0,0,8,8"
+                          AutomationProperties.Name="Stop current migration"
+                          ToolTip.Tip="Stop the active migration (retains verified destination files and originals)"/>
+                  <Button Classes="outline" Content="Details" Click="DetailsClick" Margin="0,0,8,8"
+                          AutomationProperties.Name="View current migration details"/>
+                  <Button Classes="outline" Content="Open destination" Click="OpenDestinationClick" IsVisible="{Binding CanOpenDestination}" Margin="0,0,8,8"
+                          AutomationProperties.Name="Open destination folder"/>
+                  <Button Classes="outline" Content="Copy destination path" Click="CopyDestinationClick" Margin="0,0,8,8"
+                          AutomationProperties.Name="Copy destination path to clipboard"/>
                 </WrapPanel>
-                <Button Classes="link" Content="Inspect advanced activity in Pro →" Click="ProModeClick" HorizontalAlignment="Left"/>
+                <Button Classes="link" Content="Inspect advanced activity in Pro →" Click="ProModeClick" HorizontalAlignment="Left"
+                        AutomationProperties.Name="Switch to Pro mode to inspect advanced activity"/>
               </StackPanel>
             </Border>
             <Border Classes="card" Padding="20">
@@ -128,66 +146,73 @@
                     <DataTemplate>
                       <Border Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="12">
                         <StackPanel Spacing="8">
-                          <Grid ColumnDefinitions="*,Auto">
+                          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                             <TextBlock Text="{Binding MigrationName}" FontSize="15" TextWrapping="Wrap"/>
-                            <TextBlock Grid.Column="1" Text="{Binding Status}" Classes="status-label"/>
+                            <TextBlock Grid.Column="1" Text="{Binding Status}" Classes="status-label" Classes.failed="{Binding IsFailed}"/>
                           </Grid>
-                          <ProgressBar Classes="migration" Value="{Binding DisplayProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"/>
-                          <Grid ColumnDefinitions="*,Auto">
+                          <ProgressBar Classes="migration" Value="{Binding DisplayProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"
+                                       AutomationProperties.Name="{Binding MigrationName}"/>
+                          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                             <TextBlock Classes="caption" Text="{Binding ProgressCount}"/>
                             <TextBlock Grid.Column="1" Classes="caption" Text="{Binding Amount}"/>
                           </Grid>
                           <TextBlock Classes="caption" IsVisible="{Binding InspectionTimingVisible}" Text="{Binding InspectionTimingText}" TextWrapping="Wrap"/>
                           <WrapPanel Orientation="Horizontal">
-                            <Button Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" IsVisible="{Binding HasTransferAction}" IsEnabled="{Binding CanAct}"/>
-                            <Button Classes="link" Content="Stop" Tag="{Binding}" Click="JobStopClick" IsVisible="{Binding CanStop}"/>
-                            <Button Classes="link" Content="Details" Tag="{Binding}" Click="JobDetailsClick"/>
+                            <Button Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" IsVisible="{Binding HasTransferAction}" IsEnabled="{Binding CanAct}"
+                                    AutomationProperties.Name="{Binding Action}" Margin="0,0,6,0"/>
+                            <Button Classes="link" Content="Stop" Tag="{Binding}" Click="JobStopClick" IsVisible="{Binding CanStop}"
+                                    AutomationProperties.Name="Stop migration" Margin="0,0,6,0"/>
+                            <Button Classes="link" Content="Details" Tag="{Binding}" Click="JobDetailsClick"
+                                    AutomationProperties.Name="View migration details"/>
                           </WrapPanel>
                         </StackPanel>
                       </Border>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                <Button Classes="link" Content="Load older migrations" Click="LoadOlderJobsClick" IsVisible="{Binding HasOlderJobs}"/>
+                <Button Classes="link" Content="Load older migrations" Click="LoadOlderJobsClick" IsVisible="{Binding HasOlderJobs}"
+                        AutomationProperties.Name="Load older migrations"/>
               </StackPanel>
             </Border>
           </StackPanel>
           <StackPanel IsVisible="{Binding ShowProDashboard}" Spacing="14">
-            <Grid ColumnDefinitions="*,Auto" MinHeight="62">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" MinHeight="62">
               <StackPanel VerticalAlignment="Center" Spacing="6">
-                <TextBlock Text="{Binding Page}" FontSize="32" />
-                <TextBlock Classes="muted" Text="Monitor your cloud-to-cloud migrations." FontSize="13" />
+                <TextBlock Text="{Binding Page}" FontSize="32" TextWrapping="Wrap" />
+                <TextBlock Classes="muted" Text="Monitor your cloud-to-cloud migrations." FontSize="13" TextWrapping="Wrap" />
               </StackPanel>
-              <Button Grid.Column="1" Classes="primary" Content="+ New migration" Width="190" VerticalAlignment="Center" Click="NewMigrationClick" IsEnabled="{Binding CanStart}" />
+              <Button Grid.Column="1" Classes="primary" Content="+ New migration" MinWidth="172" VerticalAlignment="Center" Click="NewMigrationClick" IsEnabled="{Binding CanStart}"
+                      AutomationProperties.Name="Create new migration"
+                      ToolTip.Tip="Configure and review a new migration plan (Ctrl+N)" />
             </Grid>
 
             <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="12" IsVisible="{Binding ShowProDashboard}">
-              <Border Grid.Column="0" Classes="card" Padding="16" MinHeight="110">
+              <Border Grid.Column="0" Classes="card" Padding="14" MinHeight="106">
                 <StackPanel Spacing="7">
-                  <TextBlock Classes="muted" Text="Active migrations" FontSize="13" />
-                  <TextBlock Text="{Binding ActiveCount}" FontSize="29" />
+                  <TextBlock Classes="muted" Text="Active migrations" FontSize="13" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding ActiveCount}" FontSize="26" TextTrimming="CharacterEllipsis" />
                   <TextBlock Classes="caption" Text="{Binding ActiveSummary}" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
-              <Border Grid.Column="1" Classes="card" Padding="16" MinHeight="110">
+              <Border Grid.Column="1" Classes="card" Padding="14" MinHeight="106">
                 <StackPanel Spacing="7">
-                  <TextBlock Classes="muted" Text="Transferred" FontSize="13" />
-                  <TextBlock Text="{Binding TransferAmount}" FontSize="29" Foreground="{StaticResource PurpleBrush}" />
+                  <TextBlock Classes="muted" Text="Transferred" FontSize="13" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding TransferAmount}" FontSize="26" Foreground="{StaticResource PurpleBrush}" TextTrimming="CharacterEllipsis" />
                   <TextBlock Classes="caption" Text="{Binding TransferTotal}" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
-              <Border Grid.Column="2" Classes="card" Padding="16" MinHeight="110">
+              <Border Grid.Column="2" Classes="card" Padding="14" MinHeight="106">
                 <StackPanel Spacing="7">
-                  <TextBlock Classes="muted" Text="Current speed" FontSize="13" />
-                  <TextBlock Text="{Binding CurrentSpeed}" FontSize="29" Foreground="{StaticResource BlueTextBrush}" />
-                  <TextBlock Classes="caption" Text="Rolling 60-second average" />
+                  <TextBlock Classes="muted" Text="Current speed" FontSize="13" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding CurrentSpeed}" FontSize="26" Foreground="{StaticResource BlueTextBrush}" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Classes="caption" Text="Rolling 60-second average" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
-              <Border Grid.Column="3" Classes="card" Padding="16" MinHeight="110">
+              <Border Grid.Column="3" Classes="card" Padding="14" MinHeight="106">
                 <StackPanel Spacing="7">
-                  <TextBlock Classes="muted" Text="Verified files" FontSize="13" />
-                  <TextBlock Text="{Binding VerifiedFiles}" FontSize="29" />
-                  <TextBlock Classes="caption" Text="Checksum verified" />
+                  <TextBlock Classes="muted" Text="Verified files" FontSize="13" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding VerifiedFiles}" FontSize="26" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Classes="caption" Text="Checksum verified" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
             </Grid>
@@ -195,15 +220,15 @@
             <Grid ColumnDefinitions="1.875*,1*" ColumnSpacing="12">
               <Border Grid.Column="0" Classes="card" Padding="18" MinHeight="298">
                 <StackPanel Spacing="12">
-                  <Grid ColumnDefinitions="*,Auto">
-                    <TextBlock Classes="section" Text="Active migration" />
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBlock Classes="section" Text="Active migration" TextWrapping="Wrap" />
                     <Border Grid.Column="1" Classes="status" Classes.failed="{Binding CurrentFailed}">
                       <TextBlock Text="{Binding MigrationStatus}" FontSize="12" HorizontalAlignment="Center" />
                     </Border>
                   </Grid>
-                  <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="16">
-                    <Border Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="12" MinHeight="74">
-                      <Grid ColumnDefinitions="42,*" ColumnSpacing="12">
+                  <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="12">
+                    <Border Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="10" MinHeight="72">
+                      <Grid ColumnDefinitions="42,*" ColumnSpacing="10">
                         <Border Width="42" Height="42" CornerRadius="8" Background="{StaticResource OrangeBrush}">
                           <TextBlock Text="{Binding SourceInitials}" HorizontalAlignment="Center" FontSize="16" />
                         </Border>
@@ -213,9 +238,9 @@
                         </StackPanel>
                       </Grid>
                     </Border>
-                    <TextBlock Grid.Column="1" Text="→" FontSize="30" Foreground="{StaticResource PurpleBrush}" VerticalAlignment="Center" />
-                    <Border Grid.Column="2" Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="12" MinHeight="74">
-                      <Grid ColumnDefinitions="42,*" ColumnSpacing="12">
+                    <TextBlock Grid.Column="1" Text="→" FontSize="26" Foreground="{StaticResource PurpleBrush}" VerticalAlignment="Center" />
+                    <Border Grid.Column="2" Background="{StaticResource SubtleBrush}" CornerRadius="8" Padding="10" MinHeight="72">
+                      <Grid ColumnDefinitions="42,*" ColumnSpacing="10">
                         <Border Width="42" Height="42" CornerRadius="8" Background="{StaticResource BlueBrush}">
                           <TextBlock Text="{Binding DestinationInitials}" HorizontalAlignment="Center" FontSize="16" />
                         </Border>
@@ -226,26 +251,32 @@
                       </Grid>
                     </Border>
                   </Grid>
-                  <Grid ColumnDefinitions="*,Auto">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                     <TextBlock Text="{Binding ProgressAmount}" FontSize="20" TextTrimming="CharacterEllipsis" />
                     <TextBlock Grid.Column="1" Text="{Binding ProgressLabel}" FontSize="20" Foreground="{StaticResource PurpleBrush}" />
                   </Grid>
-                  <ProgressBar Classes="migration" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" />
+                  <ProgressBar Classes="migration" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}"
+                               AutomationProperties.Name="Active migration progress" />
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                     <TextBlock Classes="caption" Text="{Binding TransferEstimate}" TextTrimming="CharacterEllipsis" />
                     <TextBlock Grid.Column="1" Classes="caption" Text="{Binding FileCount}" />
                   </Grid>
                   <TextBlock Classes="caption" IsVisible="{Binding InspectionTimingVisible}" Text="{Binding InspectionTimingText}" TextWrapping="Wrap"/>
-                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                     <StackPanel Spacing="4" VerticalAlignment="Center">
                       <TextBlock Text="{Binding EngineSummary}" FontSize="12" TextTrimming="CharacterEllipsis" />
                       <TextBlock Text="{Binding ZeroSummary}" FontSize="11" Foreground="{StaticResource PurpleBrush}" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                      <Button Classes="outline" Content="Details" Click="DetailsClick" />
-                      <Button Classes="lime" Content="{Binding ActionLabel}" Click="CurrentActionClick" IsVisible="{Binding CurrentHasTransferAction}" IsEnabled="{Binding CurrentCanAct}" />
-                      <Button Classes="outline" Content="Stop" Click="CurrentStopClick" IsEnabled="{Binding CurrentCanStop}" />
-                    </StackPanel>
+                    <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                      <Button Classes="outline" Content="Details" Click="DetailsClick" Margin="0,0,8,4"
+                              AutomationProperties.Name="View active migration details" />
+                      <Button Classes="lime" Content="{Binding ActionLabel}" Click="CurrentActionClick" IsVisible="{Binding CurrentHasTransferAction}" IsEnabled="{Binding CurrentCanAct}" Margin="0,0,8,4"
+                              AutomationProperties.Name="{Binding ActionLabel}"
+                              ToolTip.Tip="Pause, resume or retry the active migration" />
+                      <Button Classes="outline" Content="Stop" Click="CurrentStopClick" IsEnabled="{Binding CurrentCanStop}" Margin="0,0,0,4"
+                              AutomationProperties.Name="Stop active migration"
+                              ToolTip.Tip="Stop the active migration (unavailable when no active migration can be stopped)" />
+                    </WrapPanel>
                   </Grid>
                   <TextBlock Classes="caption" Text="{Binding CurrentMetrics}" TextWrapping="Wrap" />
                   <TextBlock Classes="caption" Text="{Binding CurrentRetryTime}" IsVisible="{Binding HasCurrentRetry}" />
@@ -253,7 +284,7 @@
               </Border>
               <Border Grid.Column="1" Classes="card" Padding="18" MinHeight="298" IsVisible="{Binding ShowProDashboard}">
                 <StackPanel Spacing="12">
-                  <Grid ColumnDefinitions="*,Auto">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                     <TextBlock Classes="section" Text="Connections" />
                     <TextBlock Grid.Column="1" Text="{Binding ConnectionsSummary}" Foreground="{StaticResource GreenTextBrush}" FontSize="12" />
                   </Grid>
@@ -276,7 +307,7 @@
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
                   <Border Height="1" Background="{StaticResource StrokeBrush}" />
-                  <TextBlock Text="{Binding StorageHeading}" FontSize="13" Foreground="{StaticResource GreenTextBrush}" />
+                  <TextBlock Text="{Binding StorageHeading}" FontSize="13" Foreground="{StaticResource GreenTextBrush}" TextWrapping="Wrap" />
                   <TextBlock Text="{Binding StorageDescription}" Classes="caption" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
@@ -285,21 +316,25 @@
             <Border Classes="card" Padding="16" IsVisible="{Binding ShowActivity}">
               <StackPanel Spacing="10">
                 <TextBlock Classes="section" Text="Transfer activity" />
-                <TextBlock Classes="caption" Text="{Binding ActivityCaption}" />
-                <ItemsControl ItemsSource="{Binding ActivityBars}">
-                  <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" Height="80" Spacing="3" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-                  <ItemsControl.ItemTemplate><DataTemplate>
-                    <Border Width="8" Height="{Binding Height}" Background="{StaticResource BlueBrush}" VerticalAlignment="Bottom" ToolTip.Tip="{Binding Label}"/>
-                  </DataTemplate></ItemsControl.ItemTemplate>
-                </ItemsControl>
-                <ComboBox ItemsSource="{Binding QueueFilters}" SelectedItem="{Binding QueueFilter, Mode=TwoWay}" />
+                <TextBlock Classes="caption" Text="{Binding ActivityCaption}" TextWrapping="Wrap" />
+                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                  <ItemsControl ItemsSource="{Binding ActivityBars}">
+                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" Height="80" Spacing="3" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate><DataTemplate>
+                      <Border Width="8" Height="{Binding Height}" Background="{StaticResource BlueBrush}" VerticalAlignment="Bottom" ToolTip.Tip="{Binding Label}"/>
+                    </DataTemplate></ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+                <ComboBox ItemsSource="{Binding QueueFilters}" SelectedItem="{Binding QueueFilter, Mode=TwoWay}"
+                          AutomationProperties.Name="Filter migrations by status" />
               </StackPanel>
             </Border>
             <Border Classes="card" Padding="16" MinHeight="242">
               <StackPanel Spacing="7">
                 <Grid ColumnDefinitions="*,Auto">
                   <TextBlock Text="{Binding QueueHeading}" Classes="section" />
-                  <Button Grid.Column="1" Classes="link" Content="Open history →" Click="HistoryClick" />
+                  <Button Grid.Column="1" Classes="link" Content="Open history →" Click="HistoryClick"
+                          AutomationProperties.Name="Open migration history" />
                 </Grid>
                 <Grid ColumnDefinitions="2*,1*,1.45*,1.1*,1*,2*" ColumnSpacing="10" Margin="12,4">
                   <TextBlock Classes="caption" Text="Migration" />
@@ -317,31 +352,37 @@
                     <DataTemplate>
                       <Border Classes="card" Padding="12,4" CornerRadius="6" MinHeight="48">
                         <Grid ColumnDefinitions="2*,1*,1.45*,1.1*,1*,2*" ColumnSpacing="10">
-                          <TextBlock Text="{Binding MigrationName}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding MigrationName}" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding MigrationName}" />
                           <TextBlock Grid.Column="1" Text="{Binding Engine}" FontSize="12" TextTrimming="CharacterEllipsis" />
                           <StackPanel Grid.Column="2" Spacing="4" VerticalAlignment="Center">
                             <TextBlock Text="{Binding Amount}" FontSize="12" TextTrimming="CharacterEllipsis" />
-                            <ProgressBar Classes="migration" IsVisible="{Binding InspectionActive}" Value="{Binding DisplayProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"/>
+                            <ProgressBar Classes="migration" IsVisible="{Binding InspectionActive}" Value="{Binding DisplayProgressPercent}" IsIndeterminate="{Binding ProgressIndeterminate}" Maximum="100"
+                                         AutomationProperties.Name="{Binding MigrationName}"/>
                             <TextBlock Classes="caption" IsVisible="{Binding InspectionActive}" Text="{Binding ProgressCount}" TextTrimming="CharacterEllipsis"/>
                           </StackPanel>
                           <TextBlock Grid.Column="3" Text="{Binding Speed}" FontSize="12" TextTrimming="CharacterEllipsis" />
                           <TextBlock Grid.Column="4" Text="{Binding Status}" Classes="status-label" Classes.failed="{Binding IsFailed}" TextTrimming="CharacterEllipsis" />
-                          <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="4">
-                            <Button Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" IsVisible="{Binding HasTransferAction}" IsEnabled="{Binding CanAct}" />
-                            <Button Classes="link" Content="Stop" Tag="{Binding}" Click="JobStopClick" IsVisible="{Binding CanStop}" />
-                            <Button Classes="link" Content="Details" Tag="{Binding}" Click="JobDetailsClick" />
-                          </StackPanel>
+                          <WrapPanel Grid.Column="5" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Classes="link" Content="{Binding Action}" Tag="{Binding}" Click="JobActionClick" IsVisible="{Binding HasTransferAction}" IsEnabled="{Binding CanAct}"
+                                    AutomationProperties.Name="{Binding Action}" Margin="0,0,4,0" />
+                            <Button Classes="link" Content="Stop" Tag="{Binding}" Click="JobStopClick" IsVisible="{Binding CanStop}"
+                                    AutomationProperties.Name="Stop migration" Margin="0,0,4,0" />
+                            <Button Classes="link" Content="Details" Tag="{Binding}" Click="JobDetailsClick"
+                                    AutomationProperties.Name="View migration details" />
+                          </WrapPanel>
                         </Grid>
                       </Border>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                <Button Classes="link" Content="Load older migrations" Click="LoadOlderJobsClick" IsVisible="{Binding HasOlderJobs}" />
+                <Button Classes="link" Content="Load older migrations" Click="LoadOlderJobsClick" IsVisible="{Binding HasOlderJobs}"
+                        AutomationProperties.Name="Load older migrations" />
                 <Border IsVisible="{Binding !HasJobs}" Background="{StaticResource SubtleBrush}" CornerRadius="6" Padding="15" MinHeight="90">
                   <StackPanel Spacing="8" VerticalAlignment="Center">
                     <TextBlock Text="No migrations in this view yet." FontSize="14" />
                     <TextBlock Classes="caption" Text="Create a copy job to begin. Verified results will appear here." TextWrapping="Wrap" />
-                    <Button Classes="link" HorizontalAlignment="Left" Content="+ New migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}" />
+                    <Button Classes="link" HorizontalAlignment="Left" Content="+ New migration" Click="NewMigrationClick" IsEnabled="{Binding CanStart}"
+                            AutomationProperties.Name="Create new migration" />
                   </StackPanel>
                 </Border>
               </StackPanel>
@@ -349,16 +390,22 @@
           </StackPanel>
 
           <StackPanel IsVisible="{Binding ShowConnections}" Spacing="18">
-            <Grid ColumnDefinitions="*,Auto">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
               <StackPanel Spacing="8">
-                <TextBlock Text="Connections" FontSize="32" />
-                <TextBlock Classes="muted" Text="Direct cloud accounts, mounted drives and local folders." />
+                <TextBlock Text="Connections" FontSize="32" TextWrapping="Wrap" />
+                <TextBlock Classes="muted" Text="Direct cloud accounts, mounted drives and local folders." TextWrapping="Wrap" />
               </StackPanel>
-              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10">
-                <Button Classes="outline" Content="Refresh" Click="RefreshClick" IsEnabled="{Binding !Preview}" />
-                <Button Classes="outline" Content="Add folder" Click="AddConnectionClick" IsEnabled="{Binding !Preview}" />
-                <Button Classes="primary" Content="Connect cloud" Click="ConnectCloudClick" IsEnabled="{Binding !Preview}" />
-              </StackPanel>
+              <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Classes="outline" Content="Refresh" Click="RefreshClick" IsEnabled="{Binding !Preview}" Margin="0,0,8,6"
+                        AutomationProperties.Name="Refresh connections"
+                        ToolTip.Tip="Refresh detected drives and cloud accounts (F5)" />
+                <Button Classes="outline" Content="Add folder" Click="AddConnectionClick" IsEnabled="{Binding !Preview}" Margin="0,0,8,6"
+                        AutomationProperties.Name="Add local or mounted folder"
+                        ToolTip.Tip="Connect a local folder or mounted drive (disabled in preview mode)" />
+                <Button Classes="primary" Content="Connect cloud" Click="ConnectCloudClick" IsEnabled="{Binding !Preview}" Margin="0,0,0,6"
+                        AutomationProperties.Name="Connect cloud account"
+                        ToolTip.Tip="Authorize a direct cloud account in the browser (disabled in preview mode)" />
+              </WrapPanel>
             </Grid>
             <ItemsControl ItemsSource="{Binding Drives}">
               <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="12" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
@@ -368,14 +415,16 @@
                     <Grid ColumnDefinitions="42,*,Auto" ColumnSpacing="14">
                       <Border Background="{Binding Accent}" Height="42" Width="42" CornerRadius="8"><TextBlock Text="{Binding Initials}" HorizontalAlignment="Center" /></Border>
                       <StackPanel Grid.Column="1" Spacing="5">
-                        <TextBlock Text="{Binding Name}" FontSize="17" />
-                        <TextBlock Classes="caption" Text="{Binding Path}" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Classes="muted" Text="{Binding Subtitle}" FontSize="12" />
+                        <TextBlock Text="{Binding Name}" FontSize="17" TextWrapping="Wrap" />
+                        <TextBlock Classes="caption" Text="{Binding Path}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Path}" />
+                        <TextBlock Classes="muted" Text="{Binding Subtitle}" FontSize="12" TextWrapping="Wrap" />
                       </StackPanel>
-                      <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
-                        <Button Classes="outline" Content="Browse" Tag="{Binding Path}" Click="BrowseDriveClick" IsVisible="{Binding !Endpoint.IsDirectCloud}" />
-                        <Button Classes="outline" Content="Manage" Tag="{Binding Endpoint}" Click="ManageCloudClick" IsVisible="{Binding Endpoint.IsDirectCloud}" />
-                      </StackPanel>
+                      <WrapPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Classes="outline" Content="Browse" Tag="{Binding Path}" Click="BrowseDriveClick" IsVisible="{Binding !Endpoint.IsDirectCloud}"
+                                AutomationProperties.Name="Browse folder in explorer" />
+                        <Button Classes="outline" Content="Manage" Tag="{Binding Endpoint}" Click="ManageCloudClick" IsVisible="{Binding Endpoint.IsDirectCloud}"
+                                AutomationProperties.Name="Manage cloud connection" />
+                      </WrapPanel>
                     </Grid>
                   </Border>
                 </DataTemplate>
@@ -384,21 +433,27 @@
             <Border Classes="card" Padding="18">
               <StackPanel Spacing="10">
                 <TextBlock Text="Direct cloud transfers use Rclone and browser authorization. Choose two named cloud endpoints in New migration." TextWrapping="Wrap" />
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <Button Classes="outline" Content="Install pinned Rclone" Click="InstallRcloneClick" IsEnabled="{Binding !Preview}" />
-                  <Button Classes="outline" Content="Import config" Click="ImportConfigClick" IsEnabled="{Binding !Preview}" />
-                </StackPanel>
+                <WrapPanel Orientation="Horizontal">
+                  <Button Classes="outline" Content="Install pinned Rclone" Click="InstallRcloneClick" IsEnabled="{Binding !Preview}" Margin="0,0,8,6"
+                          AutomationProperties.Name="Install pinned Rclone executable"
+                          ToolTip.Tip="Download and SHA-256-verify the pinned Rclone binary" />
+                  <Button Classes="outline" Content="Import config" Click="ImportConfigClick" IsEnabled="{Binding !Preview}" Margin="0,0,0,6"
+                          AutomationProperties.Name="Import dedicated Rclone configuration"
+                          ToolTip.Tip="Import an existing dedicated Rclone configuration file" />
+                </WrapPanel>
               </StackPanel>
             </Border>
           </StackPanel>
 
           <StackPanel IsVisible="{Binding ShowExplorer}" Spacing="16">
-            <Grid ColumnDefinitions="*,Auto">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
               <StackPanel Spacing="8">
-                <TextBlock Text="File explorer" FontSize="32" />
+                <TextBlock Text="File explorer" FontSize="32" TextWrapping="Wrap" />
                 <TextBlock Classes="muted" Text="Browse two endpoints, select source entries, then review the copy." TextWrapping="Wrap" />
               </StackPanel>
-              <Button Grid.Column="1" Classes="primary" Content="Review selected copy" Click="ReviewSelectionClick" IsEnabled="{Binding CanReviewSelection}" />
+              <Button Grid.Column="1" Classes="primary" Content="Review selected copy" Click="ReviewSelectionClick" IsEnabled="{Binding CanReviewSelection}"
+                      AutomationProperties.Name="Review selected copy"
+                      ToolTip.Tip="Open migration review for selected explorer entries (select source and destination folders first)" />
             </Grid>
             <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
               <local:ExplorerPane DataContext="{Binding SourceExplorer}" />
@@ -409,48 +464,61 @@
 
           <StackPanel IsVisible="{Binding ShowSettings}" Spacing="16">
             <TextBlock Text="Settings" FontSize="32" />
-            <TextBlock Classes="muted" Text="Saved defaults for new migrations." />
+            <TextBlock Classes="muted" Text="Saved defaults for new migrations." TextWrapping="Wrap" />
             <Border Classes="card" Padding="20">
               <StackPanel Spacing="10">
                 <TextBlock Classes="section" Text="Agent integration" />
                 <TextBlock Text="Connect local MCP clients, grant folder access and review agent migration plans." TextWrapping="Wrap" />
-                <Button Classes="outline" Content="Manage agent integration" Click="AgentSettingsClick" />
+                <Button Classes="outline" Content="Manage agent integration" Click="AgentSettingsClick"
+                        AutomationProperties.Name="Manage MCP agent integration" />
               </StackPanel>
             </Border>
             <Border Classes="card" Padding="20">
               <StackPanel Spacing="18">
                 <TextBlock Classes="section" Text="Transfer preferences" />
-                <Grid ColumnDefinitions="*,220">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                   <StackPanel Spacing="4"><TextBlock Text="Transfer engine" /><TextBlock Classes="caption" Text="Automatic currently selects the native engine for filesystem routes." TextWrapping="Wrap" /></StackPanel>
-                  <ComboBox Grid.Column="1" ItemsSource="{Binding EngineChoices}" SelectedItem="{Binding DefaultEngine, Mode=TwoWay}" />
+                  <ComboBox Grid.Column="1" MinWidth="168" MaxWidth="220" ItemsSource="{Binding EngineChoices}" SelectedItem="{Binding DefaultEngine, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" AutomationProperties.Name="Default transfer engine" />
                 </Grid>
-                <Grid ColumnDefinitions="*,220">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                   <StackPanel Spacing="4"><TextBlock Text="RAM buffer (MiB)" /><TextBlock Classes="caption" Text="Direct cloud transfers use two buffers per file when the RAM budget allows." TextWrapping="Wrap" /></StackPanel>
-                  <ComboBox Grid.Column="1" ItemsSource="{Binding BufferChoices}" SelectedItem="{Binding DefaultBufferMiB, Mode=TwoWay}" />
+                  <ComboBox Grid.Column="1" MinWidth="168" MaxWidth="220" ItemsSource="{Binding BufferChoices}" SelectedItem="{Binding DefaultBufferMiB, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" AutomationProperties.Name="Default RAM buffer size in MiB" />
                 </Grid>
-                <Grid ColumnDefinitions="*,220">
-                  <StackPanel Spacing="4"><TextBlock Text="Parallel files"/><TextBlock Classes="caption" Text="Workers are limited by the payload RAM budget."/></StackPanel>
-                  <ComboBox Grid.Column="1" ItemsSource="{Binding ParallelChoices}" SelectedItem="{Binding DefaultParallelTransfers, Mode=TwoWay}"/>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <StackPanel Spacing="4"><TextBlock Text="Parallel files"/><TextBlock Classes="caption" Text="Workers are limited by the payload RAM budget." TextWrapping="Wrap"/></StackPanel>
+                  <ComboBox Grid.Column="1" MinWidth="168" MaxWidth="220" ItemsSource="{Binding ParallelChoices}" SelectedItem="{Binding DefaultParallelTransfers, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" AutomationProperties.Name="Default parallel files"/>
                 </Grid>
-                <Grid ColumnDefinitions="*,220">
-                  <StackPanel Spacing="4"><TextBlock Text="Total payload RAM budget (MiB)"/><TextBlock Classes="caption" Text="The budget covers transfer buffers. Other process memory is separate."/></StackPanel>
-                  <ComboBox Grid.Column="1" ItemsSource="{Binding BudgetChoices}" SelectedItem="{Binding DefaultMemoryBudgetMiB, Mode=TwoWay}"/>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <StackPanel Spacing="4"><TextBlock Text="Total payload RAM budget (MiB)" TextWrapping="Wrap"/><TextBlock Classes="caption" Text="The budget covers transfer buffers. Other process memory is separate." TextWrapping="Wrap"/></StackPanel>
+                  <ComboBox Grid.Column="1" MinWidth="168" MaxWidth="220" ItemsSource="{Binding BudgetChoices}" SelectedItem="{Binding DefaultMemoryBudgetMiB, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" AutomationProperties.Name="Default total payload RAM budget in MiB"/>
                 </Grid>
-                <CheckBox Content="Zero Local File Copies" IsChecked="{Binding DefaultZeroCopies, Mode=TwoWay}" />
+                <CheckBox Content="Zero Local File Copies" IsChecked="{Binding DefaultZeroCopies, Mode=TwoWay}"
+                          AutomationProperties.Name="Default Zero Local File Copies" />
                 <TextBlock Classes="muted" Text="Direct-cloud streaming uses bounded memory. Mounted drives may cache files. OS paging is outside the app's control." TextWrapping="Wrap" />
-                <CheckBox Content="Remember cloud folder metadata on this device" IsChecked="{Binding PersistFolderMetadata, Mode=TwoWay}" />
+                <CheckBox Content="Remember cloud folder metadata on this device" IsChecked="{Binding PersistFolderMetadata, Mode=TwoWay}"
+                          AutomationProperties.Name="Remember cloud folder metadata on this device" />
                 <TextBlock Classes="caption" Text="Optional Google Drive folder IDs and hashed lookup keys help recover interrupted folder creation. Metadata is revalidated with the provider. No file contents are cached." TextWrapping="Wrap" />
-                <Grid ColumnDefinitions="*,220">
-                  <TextBlock Text="Bandwidth cap (MiB/s, 0 = unlimited)" />
-                  <ComboBox Grid.Column="1" ItemsSource="{Binding BandwidthChoices}" SelectedItem="{Binding DefaultBandwidth, Mode=TwoWay}" />
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <TextBlock Text="Bandwidth cap (MiB/s, 0 = unlimited)" TextWrapping="Wrap" />
+                  <ComboBox Grid.Column="1" MinWidth="168" MaxWidth="220" ItemsSource="{Binding BandwidthChoices}" SelectedItem="{Binding DefaultBandwidth, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" AutomationProperties.Name="Default bandwidth cap in MiB per second" />
                 </Grid>
-                <Grid ColumnDefinitions="*,220">
-                  <TextBlock Text="Provider request pacing (0 = off)" />
-                  <ComboBox Grid.Column="1" ItemsSource="{Binding ApiRateChoices}" SelectedItem="{Binding DefaultApiRate, Mode=TwoWay}" />
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <TextBlock Text="Provider request pacing (0 = off)" TextWrapping="Wrap" />
+                  <ComboBox Grid.Column="1" MinWidth="168" MaxWidth="220" ItemsSource="{Binding ApiRateChoices}" SelectedItem="{Binding DefaultApiRate, Mode=TwoWay}"
+                            HorizontalAlignment="Stretch" AutomationProperties.Name="Default provider API request pacing per second" />
                 </Grid>
                 <TextBlock Classes="caption" Text="{Binding StateLocation}" TextWrapping="Wrap" />
-                <Button Classes="primary" Content="Save preferences" Click="SaveSettingsClick" />
-                <Button Classes="outline" Content="Export diagnostics" Click="DiagnosticsClick" />
+                <WrapPanel Orientation="Horizontal">
+                  <Button Classes="primary" Content="Save preferences" Click="SaveSettingsClick" Margin="0,0,8,8"
+                          AutomationProperties.Name="Save transfer preferences" />
+                  <Button Classes="outline" Content="Export diagnostics" Click="DiagnosticsClick" Margin="0,0,0,8"
+                          AutomationProperties.Name="Export redacted diagnostics" />
+                </WrapPanel>
               </StackPanel>
             </Border>
           </StackPanel>
@@ -459,7 +527,7 @@
     </Grid>
 
     <Border Grid.Row="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource StrokeBrush}" BorderThickness="0,1,0,0">
-      <Grid ColumnDefinitions="*,Auto" Margin="22,0">
+      <Grid ColumnDefinitions="*,Auto" Margin="22,0" ColumnSpacing="12">
         <TextBlock Classes="caption" Text="{Binding Notice}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Notice}" />
         <TextBlock Grid.Column="1" Text="{Binding FooterState}" FontSize="11" Foreground="{StaticResource GreenTextBrush}" />
       </Grid>

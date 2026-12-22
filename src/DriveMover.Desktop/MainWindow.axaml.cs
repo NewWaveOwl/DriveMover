@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
@@ -21,6 +22,47 @@ public partial class MainWindow : Window
         {
             if (_viewModel.NeedsModeChoice) await ChooseModeAsync();
         };
+    }
+
+    protected override async void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Handled || TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() is TextBox) return;
+
+        var ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control);
+        var shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+        if (ctrl && shift && e.Key == Key.E)
+        {
+            _viewModel.SelectMode(true);
+            e.Handled = true;
+        }
+        else if (ctrl && shift && e.Key == Key.P)
+        {
+            _viewModel.SelectMode(false);
+            e.Handled = true;
+        }
+        else if (ctrl && !shift && e.Key == Key.N)
+        {
+            e.Handled = true;
+            await OpenMigrationAsync();
+        }
+        else if (ctrl && !shift && e.Key is >= Key.D1 and <= Key.D9)
+        {
+            var index = e.Key - Key.D1;
+            if (index >= 0 && index < _viewModel.Navigation.Count)
+            {
+                var target = _viewModel.Navigation[index].Title;
+                e.Handled = true;
+                if (target == "New migration") await OpenMigrationAsync();
+                else _viewModel.Navigate(target);
+            }
+        }
+        else if (e.KeyModifiers == KeyModifiers.None && e.Key == Key.F5 && !_viewModel.Preview)
+        {
+            e.Handled = true;
+            _viewModel.RefreshDrives();
+            await _viewModel.RefreshConnectionsAsync();
+        }
     }
 
     private async Task ChooseModeAsync()
@@ -145,16 +187,25 @@ public partial class MainWindow : Window
             await CloudOperationAsync("Install pinned Rclone", token => _viewModel.Runtime.Provisioner.InstallAsync(token: token), owner);
             if (!_viewModel.Runtime.Provisioner.IsInstalled) return;
         }
-        var dialog = new Window { Title = "Connect cloud account", Width = 560, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Title = "Connect cloud account", Width = 560, MinWidth = 420, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         var name = new TextBox { PlaceholderText = "Connection name (e.g. google)" };
+        AutomationProperties.SetName(name, "Connection name");
         var provider = new ComboBox { ItemsSource = new[] { "Google Drive", "Yandex Disk" }, SelectedIndex = 0, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(provider, "Cloud provider");
         var scope = new ComboBox { ItemsSource = new[] { "Read existing files (drive.readonly)", "App-created files only (drive.file)", "Read and write existing files (drive)" }, SelectedIndex = 0, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(scope, "Google Drive access scope");
         provider.SelectionChanged += (_, _) => scope.IsVisible = provider.SelectedIndex == 0;
-        var connect = new Button { Content = "Authorize in browser" };
+        var connect = new Button { Content = "Authorize in browser", IsDefault = true };
         connect.Classes.Add("primary");
+        var cancel = new Button { Content = "Cancel", Classes = { "outline" }, IsCancel = true };
         connect.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        var actions = new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal };
+        connect.Margin = new Thickness(0, 0, 8, 4);
+        actions.Children.Add(connect);
+        actions.Children.Add(cancel);
         dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 12, Children =
-            { new TextBlock { Text = "Choose provider and access level. Consent opens in your browser; no DriveMover account is required.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }, name, provider, scope, connect } };
+            { new TextBlock { Text = "Choose provider and access level. Consent opens in your browser; no DriveMover account is required.", TextWrapping = Avalonia.Media.TextWrapping.Wrap }, name, provider, scope, actions } };
         if (!await dialog.ShowDialog<bool>(owner)) return;
         var backend = provider.SelectedIndex == 0 ? "drive" : "yandex";
         var access = scope.SelectedIndex switch { 1 => "drive.file", 2 => "drive", _ => "drive.readonly" };
@@ -245,16 +296,16 @@ public partial class MainWindow : Window
     private async Task ConfirmStopAsync(JobViewModel job)
     {
         if (_viewModel.Preview || !job.CanStop) return;
-        var dialog = new Window { Title = "Stop migration", Width = 510, SizeToContent = SizeToContent.Height,
+        var dialog = new Window { Title = "Stop migration", Width = 510, MinWidth = 380, SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        var cancel = new Button { Content = "Keep running" };
-        var stop = new Button { Content = "Stop migration" };
+        var cancel = new Button { Content = "Keep running", Classes = { "primary" }, IsCancel = true, Margin = new Thickness(0, 0, 8, 4) };
+        var stop = new Button { Content = "Stop migration", Classes = { "outline" }, Margin = new Thickness(0, 0, 0, 4) };
         cancel.Click += (_, _) => dialog.Close(false);
         stop.Click += (_, _) => dialog.Close(true);
         dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children =
         {
             new TextBlock { Text = $"Stop {job.MigrationName}? Completed destination files and source files are retained. You can retry later.", TextWrapping = Avalonia.Media.TextWrapping.Wrap },
-            new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 10, Children = { cancel, stop } }
+            new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Children = { cancel, stop } }
         } };
         if (await dialog.ShowDialog<bool>(this)) await _viewModel.StopJobAsync(job);
     }
@@ -285,13 +336,14 @@ public partial class MainWindow : Window
         await _viewModel.LoadJobDetailsAsync(job);
         if (!_viewModel.Preview)
         {
-            var details = new Window { Title = "Migration details", Width = 760, Height = 650,
+            var details = new Window { Title = "Migration details", Width = 760, Height = 650, MinWidth = 500, MinHeight = 420,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner };
-            var close = new Button { Content = "Close" };
-            var json = new Button { Content = "Export JSON" };
-            var csv = new Button { Content = "Export CSV" };
-            var verify = new Button { Content = "Verify again", IsEnabled = job.Status is "Verified" or "Unverified" or "Stopped" or "Failed" or "Paused" or "Blocked" };
-            var cleanup = new Button { Content = "Review source cleanup", IsVisible = job.CanCleanup && !_viewModel.IsBusy };
+            var close = new Button { Content = "Close", Classes = { "outline" }, IsCancel = true, Margin = new Thickness(0, 0, 8, 6) };
+            var json = new Button { Content = "Export JSON", Classes = { "outline" }, Margin = new Thickness(0, 0, 8, 6) };
+            var csv = new Button { Content = "Export CSV", Classes = { "outline" }, Margin = new Thickness(0, 0, 8, 6) };
+            var verify = new Button { Content = "Verify again", Classes = { "outline" }, Margin = new Thickness(0, 0, 8, 6), IsEnabled = job.Status is "Verified" or "Unverified" or "Stopped" or "Failed" or "Paused" or "Blocked" };
+            ToolTip.SetTip(verify, verify.IsEnabled ? "Queue a read-only checksum verification attempt." : "Pause or wait for the running transfer before queuing verification.");
+            var cleanup = new Button { Content = "Review source cleanup", Classes = { "outline" }, Margin = new Thickness(0, 0, 8, 6), IsVisible = job.CanCleanup && !_viewModel.IsBusy };
             close.Click += (_, _) => details.Close();
             json.Click += async (_, _) => await ExportReportAsync(details, job, false);
             csv.Click += async (_, _) => await ExportReportAsync(details, job, true);
@@ -335,11 +387,14 @@ public partial class MainWindow : Window
                 try
                 {
                     var current = await _viewModel.Runtime.Worker.TuneAsync(job.Id);
-                    var parallelBox = new TextBox { Width = 52, Text = current.Settings.Parallel.ToString() };
-                    var rateBox = new TextBox { Width = 52, Text = current.Settings.ApiRate.ToString() };
+                    var parallelBox = new TextBox { Width = 64, Text = current.Settings.Parallel.ToString() };
+                    AutomationProperties.SetName(parallelBox, "Live parallel operations limit");
+                    var rateBox = new TextBox { Width = 64, Text = current.Settings.ApiRate.ToString() };
+                    AutomationProperties.SetName(rateBox, "Live API requests per second limit");
                     var automatic = new CheckBox { Content = "Auto", IsChecked = current.Settings.Automatic };
-                    var apply = new Button { Content = "Apply live" };
-                    var result = new TextBlock { Text = $"Limit {current.CurrentParallel}, large streams up to {current.StreamLimit}. Applies to this attempt only." };
+                    AutomationProperties.SetName(automatic, "Automatic rate-limit concurrency backoff");
+                    var apply = new Button { Content = "Apply live", Classes = { "outline" } };
+                    var result = new TextBlock { Text = $"Limit {current.CurrentParallel}, large streams up to {current.StreamLimit}. Applies to this attempt only.", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
                     apply.Click += async (_, _) =>
                     {
                         if (!int.TryParse(parallelBox.Text, out var degree) || !int.TryParse(rateBox.Text, out var rate))
@@ -352,10 +407,10 @@ public partial class MainWindow : Window
                         catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
                         { result.Text = ex.Message; }
                     };
-                    panel.Children.Add(new StackPanel { Spacing = 8, Orientation = Avalonia.Layout.Orientation.Horizontal, Children =
+                    panel.Children.Add(new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Children =
                     {
-                        new TextBlock { Text = $"Parallel (1–{current.MaximumParallel})" }, parallelBox,
-                        new TextBlock { Text = "API/s (0 unlimited)" }, rateBox, automatic, apply
+                        new TextBlock { Text = $"Parallel (1–{current.MaximumParallel})", Margin = new Thickness(0, 0, 6, 4) }, parallelBox,
+                        new TextBlock { Text = "API/s (0 unlimited)", Margin = new Thickness(8, 0, 6, 4) }, rateBox, automatic, apply
                     } });
                     panel.Children.Add(result);
                 }
@@ -450,10 +505,10 @@ public partial class MainWindow : Window
     {
         var dialog = new Window
         {
-            Title = title, Width = 550, SizeToContent = SizeToContent.Height,
+            Title = title, Width = 550, MinWidth = 360, SizeToContent = SizeToContent.Height,
             CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
-        var close = new Button { Content = "Close", HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
+        var close = new Button { Content = "Close", Classes = { "outline" }, IsCancel = true, IsDefault = true, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
         close.Click += (_, _) => dialog.Close();
         var content = new StackPanel { Spacing = 18, Margin = new Thickness(22) };
         content.Children.Add(new TextBlock { Text = title, FontSize = 22 });
