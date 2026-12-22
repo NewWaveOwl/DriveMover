@@ -41,7 +41,12 @@ public sealed record PlannedFile(
     DateTime ModifiedUtc,
     FileDisposition Disposition,
     string? DestinationHash = null,
-    IReadOnlyDictionary<string, string>? SourceHashes = null);
+    IReadOnlyDictionary<string, string>? SourceHashes = null)
+{
+    // Only a freshly bound listing may provide the object ID for a direct read.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? SourceObjectId { get; init; }
+}
 
 public sealed record PlanIssue(string Path, string Message, bool IsBlocking = true);
 
@@ -93,7 +98,8 @@ public sealed record MigrationProgress(
     DateTimeOffset? RetryAt = null,
     int RetryCount = 0,
     long ThrottleWaits = 0,
-    MigrationInspectionProgress? Inspection = null)
+    MigrationInspectionProgress? Inspection = null,
+    int PublishedFiles = 0, double ApiWaitSeconds = 0)
 {
     public double Percent => TotalBytes == 0
         ? (Phase == MigrationPhase.Completed ? 100 : 0)

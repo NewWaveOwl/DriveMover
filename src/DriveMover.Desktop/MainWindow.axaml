@@ -180,7 +180,7 @@
                 <StackPanel Spacing="7">
                   <TextBlock Classes="muted" Text="Current speed" FontSize="13" />
                   <TextBlock Text="{Binding CurrentSpeed}" FontSize="29" Foreground="{StaticResource BlueTextBrush}" />
-                  <TextBlock Classes="caption" Text="Latest transfer report" />
+                  <TextBlock Classes="caption" Text="Rolling 60-second average" />
                 </StackPanel>
               </Border>
               <Border Grid.Column="3" Classes="card" Padding="16" MinHeight="110">

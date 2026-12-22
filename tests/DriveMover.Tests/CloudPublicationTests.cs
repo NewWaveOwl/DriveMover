@@ -376,6 +376,129 @@ public sealed class CloudPublicationTests : IDisposable
         Assert.True(published);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CopyBatchesIdsAndStreamsSmallFilesWithoutChildProcesses(bool yandex)
+    {
+        var reader = new SyntheticReader();
+        var ids = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var handler = new Handler(async (request, ct) =>
+        {
+            var uri = request.RequestUri!;
+            if (uri.AbsolutePath == "/drive/v3/files") return Folder();
+            if (uri.AbsolutePath.EndsWith("/generateIds"))
+            {
+                Assert.Equal("32", ParseQuery(uri)["count"]);
+                return Json(JsonSerializer.Serialize(new { ids = Enumerable.Range(0, 32).Select(i => $"id-{i}") }));
+            }
+            if (uri.AbsolutePath.EndsWith("/download"))
+            {
+                Assert.Equal("synthetic", request.Headers.Authorization?.Parameter);
+                Assert.StartsWith("disk:/", ParseQuery(uri)["path"]);
+                return Json("""{"href":"https://downloader.disk.yandex.ru/sample"}""");
+            }
+            if (request.Method == HttpMethod.Get)
+            {
+                if (yandex)
+                {
+                    Assert.Null(request.Headers.Authorization);
+                    Assert.Equal("downloader.disk.yandex.ru", uri.Host);
+                }
+                else
+                {
+                    Assert.Equal("synthetic-source", request.Headers.Authorization?.Parameter);
+                    Assert.Equal("media", ParseQuery(uri)["alt"]);
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Payload) };
+            }
+            Assert.Equal("multipart", ParseQuery(uri)["uploadType"]);
+            var parts = Assert.IsType<MultipartContent>(request.Content).ToArray();
+            using var json = JsonDocument.Parse(await parts[0].ReadAsStringAsync(ct));
+            ids.Add(json.RootElement.GetProperty("id").GetString()!);
+            Assert.Equal(Payload, await parts[1].ReadAsByteArrayAsync(ct));
+            return Json("{}");
+        });
+        var publisher = Publisher(handler, reader);
+        var dest = new CloudConnection("google", "drive", "drive");
+        var source = yandex ? new CloudConnection("yandex", "yandex", "") : new CloudConnection("source", "drive", "drive.readonly");
+        var copy = publisher.ForCopy(source);
+        var binding = await publisher.GetAccountBindingAsync(dest, default);
+        var sourceBinding = await publisher.GetAccountBindingAsync(source, default);
+        handler.Requests.Clear();
+        // Optional synthetic pacing benchmark. Normal CI exercises the same path without sleeping.
+        var profile = Environment.GetEnvironmentVariable("DRIVEMOVER_SYNTHETIC_PROFILE");
+        var (api, parallel, buffer) = profile switch
+        {
+            "4" => (4, 4, 64),
+            "8" => (8, 6, 32),
+            "12" => (12, 8, 16),
+            _ => (0, 16, 1)
+        };
+        using var limits = DriveMover.Application.TransferLimits.Begin(new("a", "b", buffer,
+            ParallelTransfers: parallel, MemoryBudgetMiB: 512, ApiRequestsPerSecond: api));
+        Task Send(int n) => copy.PublishAsync(dest, Planned("google") with
+        {
+            SourcePath = $"rclone://{source.Name}/file{n}",
+            DestinationPath = $"rclone://google/target/file{n}",
+            SourceObjectId = yandex ? null : $"file-{n}"
+        }, buffer, _ => { }, () => { }, default, binding, sourceBinding);
+        await Parallel.ForEachAsync(Enumerable.Range(0, 16), new ParallelOptions { MaxDegreeOfParallelism = parallel },
+            async (n, _) => await Send(n));
+        Assert.Equal(yandex ? 52 : 36, handler.Requests.Count);
+        Assert.Equal(16, ids.Distinct().Count());
+        Assert.Equal(16 * Payload.Length, DriveMover.Application.TransferLimits.Sent);
+        Assert.Equal(0, reader.ReadCount);
+        Assert.Single(handler.Requests, path => path.EndsWith("/generateIds"));
+        Assert.Single(handler.Requests, path => path == "GET /drive/v3/files");
+        Assert.Equal(2, handler.Requests.Count(path => path.EndsWith("/about") || path.EndsWith("/disk")));
+        reader.Account = "replacement";
+        File.WriteAllText(Path.Combine(_root, "synthetic.conf"), "changed");
+        await Assert.ThrowsAsync<IOException>(() => Send(17));
+        Assert.Equal(16, ids.Count);
+    }
+
+    [Fact]
+    public async Task MovedFolderStopsMultipartRetryBeforeSecondWrite()
+    {
+        var writes = 0;
+        var handler = new Handler((request, ct) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/drive/v3/files")
+                return Task.FromResult(writes == 0 ? Folder() :
+                    Json("""{"files":[{"id":"moved","mimeType":"application/vnd.google-apps.folder"}]}"""));
+            if (path.EndsWith("/generateIds")) return Task.FromResult(Json("""{"ids":["reserved"]}"""));
+            if (path.EndsWith("/file-id"))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Payload) });
+            Assert.Equal(HttpMethod.Post, request.Method);
+            writes++;
+            var failure = new HttpResponseMessage(HttpStatusCode.InternalServerError);
+            failure.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.Zero);
+            return Task.FromResult(failure);
+        });
+        var copy = Publisher(handler, new()).ForCopy(new("source", "drive", "drive.readonly"));
+        var error = await Assert.ThrowsAsync<RcloneException>(() => copy.PublishAsync(new("google", "drive", "drive"),
+            Planned("google") with { SourceObjectId = "file-id" }, 1, _ => { }, () => { }, default));
+        Assert.Equal(RcloneFailure.Conflict, error.Failure);
+        Assert.Equal(1, writes);
+    }
+
+    [Fact]
+    public async Task SignedDownloadRejectsOffProviderHostBeforeReadingOrUploading()
+    {
+        var handler = new Handler((request, ct) => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/drive/v3/files" => Folder(),
+            "/drive/v3/files/generateIds" => Json("""{"ids":["reserved"]}"""),
+            "/v1/disk/resources/download" => Json("""{"href":"https://yandex.ru.invalid/file"}"""),
+            _ => throw new InvalidOperationException("Unexpected provider call.")
+        }));
+        var copy = Publisher(handler, new()).ForCopy(new("yandex", "yandex", ""));
+        await Assert.ThrowsAsync<IOException>(() => copy.PublishAsync(new("google", "drive", "drive"),
+            Planned("google") with { SourcePath = "rclone://yandex/file.txt" }, 1, _ => { }, () => { }, default));
+    }
+
     private sealed class GatedSourceStream(byte[] bytes, int chunkSize) : MemoryStream(bytes, writable: false)
     {
         public TaskCompletionSource SecondReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

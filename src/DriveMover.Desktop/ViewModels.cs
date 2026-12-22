@@ -151,7 +151,14 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
         _projectedDestinationEntries = plan.ProjectedDestinationListingEntries;
         Notify(string.Empty);
     }
-    public string Speed => BytesPerSecond > 0 ? $"{BytesPerSecond / 1048576:F1} MiB/s" : "—";
+    public static string FormatSpeed(double bytes) => bytes switch
+    {
+        >= 1048576 => $"{bytes / 1048576:F2} MiB/s",
+        >= 1024 => $"{bytes / 1024:F1} KiB/s",
+        > 0 => $"{Math.Max(1, bytes):F0} B/s",
+        _ => "—"
+    };
+    public string Speed => FormatSpeed(BytesPerSecond);
     public bool CanPause => Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Queued";
     public bool CanResume => Status is "Paused" or "Blocked" or "Stopped" or "Failed" or "Unverified";
     public bool CanStop => CanPause || Status is "Pausing" or "Paused" or "Blocked";
@@ -161,7 +168,9 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
         CanPause ? "Pause" : CanResume ? (VerifyOnly ? "Retry copy" :
             Status == "Stopped" || Status == "Failed" || Status == "Unverified" ? "Retry" : "Resume") : "Details";
     public JobTelemetry? Telemetry { get; set; }
-    public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits";
+    public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits" +
+        (Telemetry is { } sample && (sample.FilesPerSecond > 0 || sample.ApiWaitSeconds > 0)
+            ? $" · {sample.FilesPerSecond:F2} files/s · {sample.ApiWaitSeconds:N1}s API wait (summed)" : "");
     public string RetryTime => Telemetry?.RetryAt is { } time ? $"Retry at {time.ToLocalTime():T}" : "";
     public string FileCount => $"{Progress.VerifiedFiles:N0} / {Progress.TotalFiles:N0} files";
     public string Estimate => Telemetry?.EtaSeconds is > 0 and < 315360000
@@ -381,7 +390,7 @@ public sealed class MainViewModel : Bindable
     public string TransferEstimate => _current is null ? "Select a source and destination to start" :
         _current.Status == "Verified" ? "Verification complete" :
         _current.InspectionActive ? _current.InspectionLabel :
-        _current.BytesPerSecond > 0 ? $"{_current.Speed} · {_current.Estimate}" : "Speed and time estimate unavailable";
+        _current.BytesPerSecond > 0 ? $"{_current.Speed} · {(_current.Estimate == "—" ? "Estimating…" : _current.Estimate)}" : "Speed and time estimate unavailable";
     public string FileCount => _current?.ProgressCount ?? "0 / 0 files";
     public bool InspectionTimingVisible => _current?.InspectionTimingVisible == true;
     public string InspectionTimingText => _current?.InspectionTimingText ?? "";
@@ -590,8 +599,8 @@ public sealed class MainViewModel : Bindable
                 ActivityBars.Clear();
                 foreach (var sample in samples)
                     ActivityBars.Add(new(peak > 0 ? Math.Max(1, 76 * sample.BytesPerSecond / peak) : 1,
-                        $"{sample.At.ToLocalTime():T} · {sample.BytesPerSecond / 1048576:F2} MiB/s"));
-                ActivityCaption = $"{selected.MigrationName} · {samples.Length} samples · peak {peak / 1048576:F2} MiB/s";
+                        $"{sample.At.ToLocalTime():T} · {JobViewModel.FormatSpeed(sample.BytesPerSecond)}"));
+                ActivityCaption = $"{selected.MigrationName} · {samples.Length} samples · peak {JobViewModel.FormatSpeed(peak)}";
             }
             Notify(string.Empty);
         }
