@@ -23,7 +23,7 @@ var json = args.Contains("--json");
 args = args.Where(arg => arg != "--json").ToArray();
 void WriteJson<T>(T value) => Console.WriteLine(JsonSerializer.Serialize(value, MigrationReports.Json));
 
-if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker")
+if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" or "status" or "start" or "tune" or "pause" or "resume" or "cancel" or "stop" or "verify" or "report" or "diagnostics" or "settings" or "worker")
 {
     using var cts = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -100,10 +100,17 @@ if (args.Length > 0 && args[0] is "rclone" or "connections" or "jobs" or "list" 
                 var storedPlan = await runtime.Worker.GetPlanAsync(planId, cts.Token);
                 WriteJson(storedPlan);
                 break;
+            case ["tune", var tuningId] when Guid.TryParse(tuningId, out var activeId):
+                WriteJson(await runtime.Worker.TuneAsync(activeId, token: cts.Token)); break;
+            case ["tune", var tuningId, var workers, var rate, "auto" or "fixed"]
+                when Guid.TryParse(tuningId, out var activeId) && int.TryParse(workers, out var concurrency) && int.TryParse(rate, out var apiRate):
+                WriteJson(await runtime.Worker.TuneAsync(activeId, new(concurrency, apiRate, args[4] == "auto"), cts.Token)); break;
             case ["pause", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.PauseAsync(jobId, cts.Token); break;
             case ["resume", var id] when Guid.TryParse(id, out var jobId):
                 await runtime.Worker.ResumeAsync(jobId, cts.Token); break;
+            case ["resume", var id, "--buffer", var value] when Guid.TryParse(id, out var jobId) && int.TryParse(value, out var bufferMiB):
+                await runtime.Worker.ResumeWithBufferAsync(jobId, bufferMiB, cts.Token); break;
             case ["stop" or "cancel", var id, "--yes"] when Guid.TryParse(id, out var stopId):
                 await runtime.Worker.CancelAsync(stopId, true, cts.Token); break;
             case ["stop" or "cancel", _]: throw new ArgumentException("Use --yes to confirm stopping the migration.");
@@ -158,7 +165,7 @@ if (args.Length >= 3 && args[0] is ("copy" or "plan"))
         {
         Console.WriteLine($"Selected {plan.Files.Count:N0} files ({plan.TotalBytes:N0} bytes), {plan.SkippedEntries:N0} skipped entries.");
         Console.WriteLine($"To transfer: {plan.TransferBytes:N0} bytes. Identical: {plan.IdenticalFiles}. Conflicts: {plan.Conflicts}.");
-        Console.WriteLine($"Workers: {plan.EffectiveParallelTransfers} × {request.BufferMiB} MiB. {(RemoteLocation.IsRemote(request.DestinationPath) ? "Provider" : "Filesystem")} free space: {plan.AvailableBytes?.ToString("N0") ?? "unknown"}.");
+        Console.WriteLine($"Workers: {plan.EffectiveParallelTransfers} × {(MigrationRouter.UsesDoubleBuffering(plan.Request) ? "2 × " : "")}{request.BufferMiB} MiB. {(RemoteLocation.IsRemote(request.DestinationPath) ? "Provider" : "Filesystem")} free space: {plan.AvailableBytes?.ToString("N0") ?? "unknown"}.");
         foreach (var issue in plan.Issues)
             Console.WriteLine($"{(issue.IsBlocking ? "BLOCKED" : "NOTE")}: {issue.Path}: {issue.Message}");
         foreach (var file in plan.Files.Where(file => args[0] == "plan" || file.Disposition != FileDisposition.Copy))
@@ -229,12 +236,13 @@ Console.WriteLine("""
 DriveMover CLI — local and direct cloud migration
   drives
   rclone install [official-release-archive.zip]
+  tune <job-id> [<parallel> <api-requests-per-second> auto|fixed]
   connections list | test <name> | reconnect <name> | disconnect <name>
   connections connect <name> drive <drive.readonly|drive.file|drive>
   connections connect <name> yandex
   connections import <config> | export <encrypted-config>
   jobs [--state State] | status <job-id> | jobs detail <job-id> | jobs plan <job-id>
-  start <reviewed-plan.json> | pause <job-id> | resume <job-id> | stop <job-id> --yes
+  start <reviewed-plan.json> | pause <job-id> | resume <job-id> [--buffer MiB] | stop <job-id> --yes
   verify <job-id> | report <job-id> <path> --format json|csv | diagnostics <path>
   settings show | settings set <settings.json> | worker stop
   mcp help | mcp profiles | mcp config <profile-id> codex|claude

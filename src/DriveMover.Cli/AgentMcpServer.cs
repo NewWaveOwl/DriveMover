@@ -54,8 +54,12 @@ public sealed class AgentMcpTools(AgentService service)
         [Description("Optional exact source-relative paths. Omit for the entire selected source.")] string[]? selectedPaths = null,
         [Description("MiB/s, zero disables the application bandwidth cap.")] int bandwidthLimitMiB = 0,
         [Description("Provider pacing target per second, zero disables it.")] int apiRequestsPerSecond = 0,
+        [Description("RAM buffer per transfer in MiB (1–256). Direct cloud uploads use this chunk size.")] int bufferMiB = 8,
+        [Description("Requested concurrent files (1–16), limited by the payload RAM budget.")] int parallelTransfers = 2,
+        [Description("Combined payload buffer budget in MiB (at least bufferMiB, up to 4096).")] int memoryBudgetMiB = 64,
         CancellationToken cancellationToken = default) =>
-        Run(() => service.PlanAsync(source, destination, zeroLocalFileCopies, selectedPaths, bandwidthLimitMiB, apiRequestsPerSecond, cancellationToken));
+        Run(() => service.PlanAsync(source, destination, zeroLocalFileCopies, selectedPaths, bandwidthLimitMiB,
+            apiRequestsPerSecond, cancellationToken, bufferMiB, parallelTransfers, memoryBudgetMiB));
 
     [McpServerTool(Name = AgentMcpServer.ToolPrefix + "submit", Destructive = false, Idempotent = true,
         UseStructuredContent = true, OutputSchemaType = typeof(AgentReply<AgentJobReference>))]

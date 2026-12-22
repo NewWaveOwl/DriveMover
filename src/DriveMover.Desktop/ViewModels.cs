@@ -47,7 +47,7 @@ public sealed record DriveCard(StorageEndpoint Endpoint)
 public sealed class JobViewModel(MigrationRequest request, string sourceName, string destinationName) : Bindable
 {
     public Guid Id { get; init; }
-    public MigrationRequest Request { get; } = request;
+    public MigrationRequest Request { get; internal set; } = request;
     public string SourceName { get; } = sourceName;
     public string DestinationName { get; } = destinationName;
     public string? AgentName { get; set; }
@@ -68,7 +68,97 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
     public string? Error { get; private set; }
     public string Amount => $"{FormatBytes(Progress.TransferredBytes)} / {FormatBytes(Progress.TotalBytes)}";
     public string Percent => $"{Progress.Percent:F1}%";
-    public string Speed => BytesPerSecond > 0 ? $"{BytesPerSecond / 1048576:F1} MiB/s" : "—";
+    public bool InspectionActive => Status is "Scanning" or "Verifying" || Status == "Running" && Progress.Inspection is not null;
+    private readonly InspectionRateTracker _inspectionRateTracker = new();
+    private double? _localInspectionRate;
+    private int? _reviewedSourceEntries, _reviewedDestinationEntries, _projectedDestinationEntries;
+    private MigrationInspectionProgress? DisplayInspection => Progress.Inspection is { EstimatedTotal: null } inspection
+        ? inspection with { EstimatedTotal = inspection.Stage switch
+        {
+            MigrationInspectionStage.ListingSource => _reviewedSourceEntries,
+            MigrationInspectionStage.ListingDestination when Progress.Phase == MigrationPhase.Verifying => _projectedDestinationEntries,
+            MigrationInspectionStage.ListingDestination => _reviewedDestinationEntries,
+            _ => null
+        } }
+        : Progress.Inspection;
+    public bool ProgressIndeterminate => InspectionActive && DisplayInspection?.DisplayTotal is null;
+    public double DisplayProgressPercent
+    {
+        get
+        {
+            if (!InspectionActive) return Progress.Percent;
+            if (DisplayInspection is not { DisplayTotal: int total } inspection) return 0;
+            return total == 0 ? 100 : Math.Clamp(100d * inspection.Processed / total, 0, inspection.Total is null ? 99.9 : 100);
+        }
+    }
+    public string DisplayProgressLabel => ProgressIndeterminate ? Status == "Verifying" ? "Verifying…" : "Scanning…" :
+        InspectionActive && DisplayInspection is { Total: null, DisplayTotal: not null } ? $"≈ {DisplayProgressPercent:F1}%" : $"{DisplayProgressPercent:F1}%";
+    public string InspectionLabel => Progress.Inspection?.Stage switch
+    {
+        MigrationInspectionStage.ListingSource => "Scanning source…",
+        MigrationInspectionStage.ListingDestination => "Scanning destination…",
+        MigrationInspectionStage.CheckingEntries => "Checking files and folders…",
+        MigrationInspectionStage.PreparingFolders => "Preparing destination folders…",
+        MigrationInspectionStage.VerifyingFiles => "Checking file hashes…",
+        MigrationInspectionStage.VerifyingFolders => "Checking destination folders…",
+        _ => Status == "Verifying" ? "Verifying destination…" : "Checking files…"
+    };
+    public string ProgressCount
+    {
+        get
+        {
+            if (!InspectionActive) return FileCount;
+            if (DisplayInspection is not { } inspection) return "Checking metadata…";
+            if (inspection.DisplayTotal is not int total) return $"{inspection.Processed:N0} entries listed";
+            var unit = inspection.Stage switch
+            {
+                MigrationInspectionStage.PreparingFolders or MigrationInspectionStage.VerifyingFolders => "folders",
+                MigrationInspectionStage.VerifyingFiles => "files",
+                _ => "entries"
+            };
+            return $"{inspection.Processed:N0} / {(inspection.Total is null ? "≈ " : "")}{total:N0} {unit}";
+        }
+    }
+    public bool InspectionTimingVisible => InspectionActive && Progress.Inspection is not null;
+    public string InspectionTimingText
+    {
+        get
+        {
+            if (!InspectionTimingVisible) return "";
+            var inspection = DisplayInspection!;
+            var rate = Telemetry?.InspectionEntriesPerSecond ?? _localInspectionRate;
+            if (rate is not > 0) return "Estimating inspection speed…";
+            var unit = inspection.Stage switch
+            {
+                MigrationInspectionStage.PreparingFolders or MigrationInspectionStage.VerifyingFolders => "folders",
+                MigrationInspectionStage.VerifyingFiles => "files",
+                _ => "entries"
+            };
+            var speed = $"{rate.Value:N1} {unit}/s";
+            var remaining = InspectionRateTracker.RemainingSeconds(inspection, rate);
+            if (remaining is > 0 and < 315360000)
+                return $"{speed} · about {FormatDuration(TimeSpan.FromSeconds(Math.Ceiling(remaining.Value)))} remaining";
+            return inspection.DisplayTotal is null ? $"{speed} · total unknown" : speed;
+        }
+    }
+    private static string FormatDuration(TimeSpan time) => time.TotalDays >= 1 ? $"{(int)time.TotalDays}d {time.Hours}h" :
+        time.TotalHours >= 1 ? $"{(int)time.TotalHours}h {time.Minutes}m" : time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes}m {time.Seconds}s" : $"{time.Seconds}s";
+
+    public void SetReviewedListingEstimates(MigrationPlan plan)
+    {
+        _reviewedSourceEntries = plan.ReviewedSourceEntries;
+        _reviewedDestinationEntries = plan.DestinationListingEntries;
+        _projectedDestinationEntries = plan.ProjectedDestinationListingEntries;
+        Notify(string.Empty);
+    }
+    public static string FormatSpeed(double bytes) => bytes switch
+    {
+        >= 1048576 => $"{bytes / 1048576:F2} MiB/s",
+        >= 1024 => $"{bytes / 1024:F1} KiB/s",
+        > 0 => $"{Math.Max(1, bytes):F0} B/s",
+        _ => "—"
+    };
+    public string Speed => FormatSpeed(BytesPerSecond);
     public bool CanPause => Status is "Running" or "Scanning" or "Verifying" or "Retrying" or "Queued";
     public bool CanResume => Status is "Paused" or "Blocked" or "Stopped" or "Failed" or "Unverified";
     public bool CanStop => CanPause || Status is "Pausing" or "Paused" or "Blocked";
@@ -78,7 +168,10 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
         CanPause ? "Pause" : CanResume ? (VerifyOnly ? "Retry copy" :
             Status == "Stopped" || Status == "Failed" || Status == "Unverified" ? "Retry" : "Resume") : "Details";
     public JobTelemetry? Telemetry { get; set; }
-    public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits";
+    public string Metrics => $"Sent {FormatBytes(Telemetry?.SentBytes ?? Progress.SentBytes ?? 0)} · Verified {FormatBytes(Telemetry?.VerifiedBytes ?? Progress.VerifiedBytes ?? 0)} · {Telemetry?.ErrorCount ?? 0} errors · {Telemetry?.RetryCount ?? 0} retries · {Telemetry?.ThrottleWaits ?? 0} pacing waits" +
+        (Telemetry is { } sample && (sample.FilesPerSecond > 0 || sample.ApiWaitSeconds > 0)
+            ? $" · {sample.FilesPerSecond:F2} files/s · {sample.ApiWaitSeconds:N1}s API wait (summed)" : "") +
+        (Progress.SourceStorageRestricted ? " · Yandex storage restriction · using Rclone" : "");
     public string RetryTime => Telemetry?.RetryAt is { } time ? $"Retry at {time.ToLocalTime():T}" : "";
     public string FileCount => $"{Progress.VerifiedFiles:N0} / {Progress.TotalFiles:N0} files";
     public string Estimate => Telemetry?.EtaSeconds is > 0 and < 315360000
@@ -101,6 +194,9 @@ public sealed class JobViewModel(MigrationRequest request, string sourceName, st
             _ => "Failed"
         };
         BytesPerSecond = Status is "Paused" or "Failed" or "Verified" ? 0 : Math.Max(0, rate);
+        var sampleTime = Telemetry is { } telemetry ? TimeSpan.FromTicks(telemetry.At.UtcTicks) : Stopwatch.GetElapsedTime(0);
+        _localInspectionRate = _inspectionRateTracker.Observe(value.Phase, InspectionActive ? value.Inspection : null,
+            Telemetry?.Attempt ?? 0, sampleTime);
         Notify(string.Empty);
     }
 
@@ -130,6 +226,7 @@ public sealed class MainViewModel : Bindable
     private long? _historyCursor;
     private bool _olderLoaded;
     private Guid? _lastActiveId;
+    private readonly HashSet<Guid> _loadedLegacyInspectionEstimates = [];
     private readonly DispatcherTimer? _timer;
     private JobViewModel? _current;
     private string _page = "Dashboard";
@@ -153,6 +250,7 @@ public sealed class MainViewModel : Bindable
                 DefaultMemoryBudgetMiB = saved.MemoryBudgetMiB; DefaultEngine = saved.Engine;
                 DefaultZeroCopies = saved.ZeroLocalFileCopies; DefaultBandwidth = saved.BandwidthLimitMiB;
                 DefaultApiRate = saved.ApiRequestsPerSecond; _easyMode = saved.EasyMode;
+                PersistFolderMetadata = saved.PersistFolderMetadata;
                 NeedsModeChoice = !saved.ModeSelected;
             }
             catch (IOException ex) { Notice = ex.Message; }
@@ -201,6 +299,7 @@ public sealed class MainViewModel : Bindable
     public EnginePreference DefaultEngine { get; set; } = EnginePreference.Automatic;
     public int DefaultBandwidth { get; set; }
     public int DefaultApiRate { get; set; }
+    public bool PersistFolderMetadata { get; set; }
     private bool _easyMode = true;
     public bool NeedsModeChoice { get; private set; }
     public bool EasyMode => _easyMode;
@@ -226,7 +325,7 @@ public sealed class MainViewModel : Bindable
         try
         {
             Runtime.Settings.Save(new(DefaultEngine, DefaultBufferMiB, DefaultParallelTransfers, DefaultMemoryBudgetMiB,
-                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice));
+                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice, PersistFolderMetadata));
             Notice = "Transfer preferences saved.";
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { Notice = ex.Message; }
@@ -258,7 +357,7 @@ public sealed class MainViewModel : Bindable
     public bool CurrentCanStop => _current?.CanStop == true;
     public bool CurrentCanAct => _current?.CanAct != false;
     public bool CurrentHasTransferAction => _current?.HasTransferAction != false;
-    public int[] BufferChoices { get; } = [16, 32, 64, 128, 256];
+    public int[] BufferChoices { get; } = [1, 2, 4, 8, 16, 32, 64, 128, 256];
     public int[] ParallelChoices { get; } = [1, 2, 4, 8, 16];
     public int[] BudgetChoices { get; } = [64, 128, 256, 512, 1024, 2048, 4096];
     public EnginePreference[] EngineChoices { get; } = Enum.GetValues<EnginePreference>();
@@ -286,15 +385,25 @@ public sealed class MainViewModel : Bindable
     public string MigrationStatus => _current?.Status ?? "Idle";
     public bool CurrentFailed => _current?.IsFailed == true;
     public string ProgressAmount => _current?.Amount ?? "0 B / 0 B";
-    public double ProgressPercent => _current?.Progress.Percent ?? 0;
-    public string ProgressLabel => _current?.Percent ?? "0.0%";
+    public double ProgressPercent => _current?.DisplayProgressPercent ?? 0;
+    public bool ProgressIndeterminate => _current?.ProgressIndeterminate == true;
+    public string ProgressLabel => _current?.DisplayProgressLabel ?? "0.0%";
     public string TransferEstimate => _current is null ? "Select a source and destination to start" :
         _current.Status == "Verified" ? "Verification complete" :
-        _current.Status == "Scanning" ? "Checking files…" :
-        _current.Status == "Verifying" ? "Verifying destination…" :
-        _current.BytesPerSecond > 0 ? $"{_current.Speed} · {_current.Estimate}" : "Speed and time estimate unavailable";
-    public string FileCount => _current?.FileCount ?? "0 / 0 files";
-    public string EngineSummary => _current is null ? "Automatic engine · 64 MiB buffer" : $"{_current.Engine} · {_current.Request.BufferMiB} MiB buffer";
+        _current.InspectionActive ? _current.InspectionLabel :
+        _current.BytesPerSecond > 0 ? $"{_current.Speed} · {(_current.Estimate == "—" ? "Estimating…" : _current.Estimate)}" : "Speed and time estimate unavailable";
+    public string FileCount => _current?.ProgressCount ?? "0 / 0 files";
+    public bool InspectionTimingVisible => _current?.InspectionTimingVisible == true;
+    public string InspectionTimingText => _current?.InspectionTimingText ?? "";
+    public string EngineSummary
+    {
+        get
+        {
+            if (_current is null) return "Automatic engine · 64 MiB buffer";
+            var doubleBuffered = MigrationRouter.UsesDoubleBuffering(_current.Request);
+            return $"{_current.Engine} · {(doubleBuffered ? "2 × " : "")}{_current.Request.BufferMiB} MiB buffer{(doubleBuffered ? "s" : "")}";
+        }
+    }
     public string ZeroSummary => _current?.Request.ZeroLocalFileCopies == true ? "Zero Local File Copies: ON" : "Zero Local File Copies: OFF";
     public string ActionLabel => _current is null ? "Start migration" : _current.Action;
     public string StorageHeading => Preview ? "Storage check passed" : "Detected drives";
@@ -457,6 +566,7 @@ public sealed class MainViewModel : Bindable
             if (append) Jobs.Add(job); else Jobs.Insert(0, job);
         }
         job.Result = snapshot.Result;
+        job.Request = snapshot.Request;
         job.AgentName = snapshot.AgentName;
         job.VerifyOnly = snapshot.VerifyOnly;
         job.Telemetry = snapshot.Telemetry;
@@ -479,6 +589,9 @@ public sealed class MainViewModel : Bindable
             _lastActiveId = page.ActiveJobId;
             _busy = page.ActiveJobId.HasValue;
             _current ??= Jobs.FirstOrDefault();
+            if (_current is { InspectionActive: true, Progress.Inspection: { Stage: MigrationInspectionStage.ListingSource, EstimatedTotal: null } } inspecting &&
+                _loadedLegacyInspectionEstimates.Add(inspecting.Id))
+                _ = LoadLegacyInspectionEstimateAsync(inspecting);
             if (page.RecoveryWarning is { } warning) Notice = warning;
             if (ShowActivity && _current is { } selected)
             {
@@ -487,8 +600,8 @@ public sealed class MainViewModel : Bindable
                 ActivityBars.Clear();
                 foreach (var sample in samples)
                     ActivityBars.Add(new(peak > 0 ? Math.Max(1, 76 * sample.BytesPerSecond / peak) : 1,
-                        $"{sample.At.ToLocalTime():T} · {sample.BytesPerSecond / 1048576:F2} MiB/s"));
-                ActivityCaption = $"{selected.MigrationName} · {samples.Length} samples · peak {peak / 1048576:F2} MiB/s";
+                        $"{sample.At.ToLocalTime():T} · {JobViewModel.FormatSpeed(sample.BytesPerSecond)}"));
+                ActivityCaption = $"{selected.MigrationName} · {samples.Length} samples · peak {JobViewModel.FormatSpeed(peak)}";
             }
             Notify(string.Empty);
         }
@@ -497,6 +610,18 @@ public sealed class MainViewModel : Bindable
             Notice = ex.Message;
         }
         finally { _refreshing = false; }
+    }
+
+    private async Task LoadLegacyInspectionEstimateAsync(JobViewModel job)
+    {
+        // Older workers send counts but no reviewed listing estimate. Fetch the
+        // selected job's reviewed plan once, never as part of recurring status polling.
+        try
+        {
+            job.SetReviewedListingEstimates(await Runtime.Worker.GetPlanAsync(job.Id));
+            Notify(string.Empty);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException) { }
     }
 
     public async Task<CleanupResult?> CleanupAsync(JobViewModel job, string confirmation, bool confirmed)

@@ -75,7 +75,7 @@ public sealed class QueueAndSettingsTests : IDisposable
     public void SettingsAreValidatedAndPersisted()
     {
         var store = new SettingsStore(_root);
-        var settings = new AppSettings(EnginePreference.Rclone, 8, 2, 64, true, 10, 5, true);
+        var settings = new AppSettings(EnginePreference.Rclone, 8, 2, 64, true, 10, 5, true, PersistFolderMetadata: true);
         store.Save(settings);
         Assert.Equal(settings, new SettingsStore(_root).Load());
         Assert.Throws<ArgumentOutOfRangeException>(() => store.Save(settings with { MemoryBudgetMiB = 1 }));

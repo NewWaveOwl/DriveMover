@@ -5,15 +5,16 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DriveMover.Domain;
+using DriveMover.Application;
 using DriveMover.Engines.Rclone;
 
 namespace DriveMover.Infrastructure;
 
 internal sealed record WorkerRequest(string Command, Guid Id = default, MigrationPlan? Plan = null, long? Cursor = null, int Offset = 0,
-    JobState? State = null, bool Confirmed = false, Guid? AgentProfileId = null);
+    JobState? State = null, bool Confirmed = false, Guid? AgentProfileId = null, int? BufferMiB = null, TransferSettings? Tuning = null);
 internal sealed record WorkerResponse(Guid Id = default, JobPage? Page = null, JobSummary? Summary = null,
     MigrationPlan? Plan = null, VerificationPage? Verification = null, string? Error = null, IReadOnlyList<JobTelemetry>? Telemetry = null,
-    string? ErrorCode = null, AgentVerificationReport? AgentReport = null);
+    string? ErrorCode = null, AgentVerificationReport? AgentReport = null, TransferStatus? Tuning = null);
 internal sealed class WorkerMessageTooLargeException() : IOException("Migration metadata exceeds the worker message limit.");
 
 internal static class WorkerProtocol
@@ -106,11 +107,17 @@ public sealed class WorkerClient(string root)
             summary.BytesCopied, issues, summary.ProviderVerified);
     }
 
+    public async Task<TransferStatus> TuneAsync(Guid id, TransferSettings? settings = null, CancellationToken token = default) =>
+        (await SendAsync(new("tune", id, Tuning: settings), token)).Tuning ?? throw new IOException("Live tuning unavailable.");
+
     public async Task PauseAsync(Guid id, CancellationToken token = default) =>
         await SendAsync(new("pause", id), token);
 
     public async Task ResumeAsync(Guid id, CancellationToken token = default) =>
         await SendAsync(new("resume", id), token);
+
+    public async Task ResumeWithBufferAsync(Guid id, int bufferMiB, CancellationToken token = default) =>
+        await SendAsync(new("resume", id, BufferMiB: bufferMiB), token);
 
     public async Task CancelAsync(Guid id, bool confirmed, CancellationToken token = default) =>
         await SendAsync(new("cancel", id, Confirmed: confirmed), token);
@@ -272,6 +279,13 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                     store.Save(submitted, recordAttempt: false);
                     PumpQueue(store);
                     return new(submitted.Id);
+                case "tune":
+                    if (_active is not { Tuning: { } tuning } running || running.Current.Id != request.Id ||
+                        running.Current.State != JobState.Running || running.Current.VerifyOnly ||
+                        running.Current.Progress.Phase is MigrationPhase.Verifying or MigrationPhase.Completed)
+                        throw new IOException("Select a running direct cloud copy.");
+                    if (request.Tuning is { } settings) tuning.Configure(settings);
+                    return new(Tuning: tuning.Status);
                 case "pause":
                 case "cancel":
                     if (request.Command == "cancel" && !request.Confirmed)
@@ -282,7 +296,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                 case "resume":
                 case "verify":
                     var existing = store.Get(request.Id) ?? throw new IOException("Worker job is missing.");
-                    ScheduleRetry(store, existing, request.Command == "verify");
+                    ScheduleRetry(store, existing, request.Command == "verify", request.BufferMiB);
                     PumpQueue(store);
                     return new(request.Id);
                 default:
@@ -383,11 +397,12 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             throw new AgentAccessException("job_denied", "Job is outside the agent's current authorization.");
     }
 
-    private static void ScheduleRetry(JobStore store, StoredJob existing, bool verifyOnly)
+    private static void ScheduleRetry(JobStore store, StoredJob existing, bool verifyOnly, int? bufferMiB = null)
     {
         // Each command selects the next operation independently of the last attempt.
         if (existing.State is JobState.Queued or JobState.Running)
         {
+            if (bufferMiB is not null) throw new IOException("Pause the migration before changing its buffer.");
             if (existing.VerifyOnly != verifyOnly) throw new IOException("The job has already been scheduled for another operation.");
             return;
         }
@@ -395,11 +410,18 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             throw new IOException("Wait for the current interruption to finish.");
         if (!verifyOnly && existing.State == JobState.Verified)
             throw new IOException("The verified migration is complete.");
+        if (bufferMiB is int buffer)
+        {
+            if (verifyOnly) throw new IOException("The transfer buffer can only be changed for a copy retry.");
+            var request = existing.Plan.Request with { BufferMiB = buffer };
+            var parallel = DriveMover.Application.MigrationRouter.ValidateResources(request);
+            existing = existing with { Plan = existing.Plan with { Request = request, EffectiveParallelTransfers = parallel } };
+        }
         store.Save(existing with
         {
             State = JobState.Queued, Progress = QueuedProgress(existing.Plan),
             Error = null, Result = null, Telemetry = null, VerifyOnly = verifyOnly
-        }, recordAttempt: false);
+        }, recordAttempt: false, replaceResourceSettings: bufferMiB is not null);
     }
 
     private static MigrationProgress QueuedProgress(MigrationPlan plan) =>
@@ -434,7 +456,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         {
             State = stop ? JobState.Stopping : JobState.Pausing,
             Progress = active.Current.Progress with { Phase = stop ? MigrationPhase.Stopping : MigrationPhase.Pausing },
-            Telemetry = active.Current.Telemetry is { } sample ? sample with { BytesPerSecond = 0, EtaSeconds = null } : null
+            Telemetry = active.Current.Telemetry is { } sample ? sample with { BytesPerSecond = 0, FilesPerSecond = 0, EtaSeconds = null } : null
         };
         store.Save(active.Current);
         active.CancellationTask ??= CancelSafelyAsync(active.Cancellation);
@@ -473,17 +495,20 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
     private async Task ExecuteAsync(JobStore store, ActiveJob active)
     {
         var job = active.Current;
+        using var liveSettings = active.Tuning?.Attach();
         var reporter = new InlineProgress(progress =>
         {
             lock (_gate)
             {
                 if (_active != active) return;
                 var previous = active.Current.Progress.Phase;
+                var previousInspection = active.Current.Progress.Inspection?.Stage;
                 progress = progress with { TotalBytes = active.ReviewedBytes, TotalFiles = active.ReviewedFiles };
                 if (active.Current.State == JobState.Pausing) progress = progress with { Phase = MigrationPhase.Pausing };
                 if (active.Current.State == JobState.Stopping) progress = progress with { Phase = MigrationPhase.Stopping };
                 active.Current = active.Current with { Progress = progress };
-                if (active.Clock.Elapsed - active.LastCheckpoint < TimeSpan.FromSeconds(1) && previous == progress.Phase) return;
+                if (active.Clock.Elapsed - active.LastCheckpoint < TimeSpan.FromSeconds(1) && previous == progress.Phase &&
+                    previousInspection == progress.Inspection?.Stage) return;
                 active.Current = active.Current with { Telemetry = active.Sample(progress, terminal: false) };
                 store.Save(active.Current);
             }
@@ -515,7 +540,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
                         TotalBytes = active.ReviewedBytes,
                         TransferredBytes = job.VerifyOnly ? result.BytesVerified : current.Progress.TransferredBytes,
                         TotalFiles = active.ReviewedFiles, VerifiedFiles = result.FilesVerified, VerifiedBytes = result.BytesVerified,
-                        ActualBytesCopied = copied, RetryAt = null
+                        ActualBytesCopied = copied, RetryAt = null, Inspection = null
                     } };
             }
             else if (failure is OperationCanceledException || active.Cancellation.IsCancellationRequested)
@@ -532,7 +557,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
             }
             else
             {
-                var blocked = failure is RcloneException { Failure: RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication };
+                var blocked = failure is RcloneException { Failure: RcloneFailure.Overdraft or RcloneFailure.Quota or RcloneFailure.RateLimited or RcloneFailure.Authentication };
                 current = current with
                 {
                     State = blocked ? JobState.Blocked : JobState.Failed,
@@ -561,6 +586,8 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
     private sealed class ActiveJob(StoredJob job)
     {
         public StoredJob Current { get; set; } = job;
+        public TransferTuning? Tuning { get; } = RemoteLocation.IsRemote(job.Plan.Request.SourcePath) && !job.VerifyOnly
+            ? new TransferTuning(job.Plan.Request) : null;
         // PumpQueue initializes progress from the reviewed plan once before starting the attempt.
         public long ReviewedBytes { get; } = job.Progress.TotalBytes;
         public int ReviewedFiles { get; } = job.Progress.TotalFiles;
@@ -569,27 +596,23 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         public Task? CancellationTask { get; set; }
         public Stopwatch Clock { get; } = Stopwatch.StartNew();
         public TimeSpan LastCheckpoint { get; private set; }
-        private long _lastSent;
-        private double _rate;
+        private readonly DriveMover.Application.TransferRateTracker _rates = new();
+        private readonly DriveMover.Application.InspectionRateTracker _inspectionRate = new();
 
         public JobTelemetry Sample(MigrationProgress progress, bool terminal, int errorCount = 0)
         {
             var elapsed = Clock.Elapsed;
             var sent = progress.SentBytes ?? progress.ActualBytesCopied ?? 0;
-            var seconds = (elapsed - LastCheckpoint).TotalSeconds;
-            if (progress.Phase == MigrationPhase.Copying && !terminal && seconds >= 0.1)
-            {
-                var latest = Math.Max(0, sent - _lastSent) / seconds;
-                _rate = _rate <= 0 ? latest : 0.65 * _rate + 0.35 * latest;
-            }
-            else if (terminal || progress.Phase != MigrationPhase.Copying) _rate = 0;
-            _lastSent = sent;
+            var rates = !terminal && progress.Phase is MigrationPhase.Copying or MigrationPhase.Retrying
+                ? _rates.Observe(elapsed, sent, progress.TransferredBytes, progress.PublishedFiles, progress.TotalBytes)
+                : default;
             LastCheckpoint = elapsed;
-            var eta = _rate > 0 && progress.TotalBytes > progress.TransferredBytes
-                ? (double?)(progress.TotalBytes - progress.TransferredBytes) / _rate : null;
+            var inspectionRate = _inspectionRate.Observe(progress.Phase, terminal ? null : progress.Inspection, Current.Attempt, elapsed);
+            var inspectionEta = DriveMover.Application.InspectionRateTracker.RemainingSeconds(progress.Inspection, inspectionRate);
             return new(DateTimeOffset.UtcNow, Current.Attempt, progress.Phase, sent,
                 progress.VerifiedBytes ?? 0, Math.Max(ReviewedBytes, progress.TotalBytes),
-                _rate, eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount);
+                rates.Speed, rates.Eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount,
+                inspectionRate, inspectionEta, rates.Files, progress.ApiWaitSeconds);
         }
     }
 

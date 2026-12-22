@@ -64,6 +64,12 @@ public sealed class CloudConnections(IRcloneRunner runner, string configPath)
         catch (IOException) { throw new IOException("Cloud configuration is in use by another operation. Try again when it finishes."); }
     }
 
+    internal string ConfigFingerprint()
+    {
+        using var file = File.OpenRead(configPath);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file));
+    }
+
     public string Revision()
     {
         var path = configPath + ".revision";

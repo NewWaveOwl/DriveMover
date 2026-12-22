@@ -329,6 +329,39 @@ public partial class MainWindow : Window
                 moreIssues,
                 new WrapPanel { Children = { json, csv, verify, cleanup, close } }
             } };
+            if (_viewModel.ProMode && DriveMover.Domain.RemoteLocation.IsRemote(job.Request.SourcePath) &&
+                job.Status is "Running" or "Scanning" or "Retrying")
+            {
+                try
+                {
+                    var current = await _viewModel.Runtime.Worker.TuneAsync(job.Id);
+                    var parallelBox = new TextBox { Width = 52, Text = current.Settings.Parallel.ToString() };
+                    var rateBox = new TextBox { Width = 52, Text = current.Settings.ApiRate.ToString() };
+                    var automatic = new CheckBox { Content = "Auto", IsChecked = current.Settings.Automatic };
+                    var apply = new Button { Content = "Apply live" };
+                    var result = new TextBlock { Text = $"Limit {current.CurrentParallel}, large streams up to {current.StreamLimit}. Applies to this attempt only." };
+                    apply.Click += async (_, _) =>
+                    {
+                        if (!int.TryParse(parallelBox.Text, out var degree) || !int.TryParse(rateBox.Text, out var rate))
+                        { result.Text = "Enter whole numbers."; return; }
+                        try
+                        {
+                            var status = await _viewModel.Runtime.Worker.TuneAsync(job.Id, new(degree, rate, automatic.IsChecked == true));
+                            result.Text = $"Applied for this attempt. Active limit {status.CurrentParallel}, API cap {status.Settings.ApiRate}/s.";
+                        }
+                        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                        { result.Text = ex.Message; }
+                    };
+                    panel.Children.Add(new StackPanel { Spacing = 8, Orientation = Avalonia.Layout.Orientation.Horizontal, Children =
+                    {
+                        new TextBlock { Text = $"Parallel (1–{current.MaximumParallel})" }, parallelBox,
+                        new TextBlock { Text = "API/s (0 unlimited)" }, rateBox, automatic, apply
+                    } });
+                    panel.Children.Add(result);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
+                { panel.Children.Add(new TextBlock { Text = "Live tuning unavailable for this attempt." }); }
+            }
             if (_viewModel.ProMode)
             {
                 try
