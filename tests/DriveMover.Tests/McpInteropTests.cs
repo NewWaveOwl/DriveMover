@@ -363,7 +363,7 @@ public sealed class McpInteropTests : IDisposable
     {
         var launch = AgentClientLaunch.LocateCli() ?? throw new InvalidOperationException("CLI build unavailable.");
         var env = StdioClientTransportOptions.GetDefaultEnvironmentVariables();
-        foreach (var variable in new[] { "DOTNET_ROOT", "DOTNET_ROOT_ARM64", "DOTNET_ROOT_X64", "DOTNET_MULTILEVEL_LOOKUP" })
+        foreach (var variable in new[] { "DOTNET_ROOT", "DOTNET_ROOT_ARM64", "DOTNET_ROOT_X64", "DOTNET_MULTILEVEL_LOOKUP", "TMPDIR", "TMP", "TEMP", "XDG_RUNTIME_DIR" })
         {
             if (Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value)
                 env[variable] = value;
