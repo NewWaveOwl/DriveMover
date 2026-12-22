@@ -7,7 +7,7 @@ namespace DriveMover.Engines.Native;
 
 internal sealed class NativeMigrationPlanner
 {
-    public async Task<MigrationPlan> CreateAsync(MigrationRequest request, CancellationToken token)
+    public async Task<MigrationPlan> CreateAsync(MigrationRequest request, CancellationToken token, Action<MigrationInspectionProgress>? inspection = null)
     {
         if (request.ZeroLocalFileCopies)
             throw new NotSupportedException("The native filesystem engine cannot guarantee zero local file copies.");
@@ -50,9 +50,12 @@ internal sealed class NativeMigrationPlanner
                 info.Length, info.LastWriteTimeUtc, FileDisposition.Copy));
         }
 
+        var scanned = 0;
+        inspection?.Invoke(new(MigrationInspectionStage.ListingSource, scanned));
         if (!sourceIsDirectory)
         {
             ScanEntry(source, Path.GetFileName(source), sourceAttributes);
+            scanned++;
         }
         else
         {
@@ -75,6 +78,7 @@ internal sealed class NativeMigrationPlanner
                 foreach (var path in entries.OrderBy(path => path, Comparer))
                 {
                     token.ThrowIfCancellationRequested();
+                    inspection?.Invoke(new(MigrationInspectionStage.ListingSource, scanned++));
                     var relative = Path.GetRelativePath(source, path);
                     if (!IntersectsSelection(relative, selection) || filter.IsExcluded(relative))
                     {
@@ -102,10 +106,14 @@ internal sealed class NativeMigrationPlanner
                 }
             }
         }
+        inspection?.Invoke(new(MigrationInspectionStage.ListingSource, scanned));
 
+        var checkedEntries = 0;
+        var checkTotal = directories.Count + sources.Count;
         foreach (var directory in directories)
         {
             token.ThrowIfCancellationRequested();
+            inspection?.Invoke(new(MigrationInspectionStage.CheckingEntries, checkedEntries++, checkTotal));
             try
             {
                 CheckAncestors(directory);
@@ -124,6 +132,7 @@ internal sealed class NativeMigrationPlanner
         foreach (var original in sources.OrderBy(file => file.RelativePath, Comparer))
         {
             token.ThrowIfCancellationRequested();
+            inspection?.Invoke(new(MigrationInspectionStage.CheckingEntries, checkedEntries++, checkTotal));
             try
             {
                 CheckAncestors(original.DestinationPath);
@@ -135,6 +144,7 @@ internal sealed class NativeMigrationPlanner
                 files.Add(original with { Disposition = FileDisposition.Conflict });
             }
         }
+        inspection?.Invoke(new(MigrationInspectionStage.CheckingEntries, checkedEntries, checkTotal));
 
         var available = AvailableBytes(destination);
         var transferBytes = files.Where(file => file.Disposition != FileDisposition.Identical).Sum(file => file.Length);
@@ -147,7 +157,7 @@ internal sealed class NativeMigrationPlanner
             issues.Add(new PlanIssue(source, "The selection contains no eligible entries.", false));
 
         return new MigrationPlan(request, files, directories.OrderBy(path => path.Length).ToArray(),
-            issues, skipped, available, parallel);
+            issues, skipped, available, parallel, SourceListingEntries: scanned);
     }
 
     private static async Task<PlannedFile> ResolveConflictAsync(PlannedFile file, ConflictPolicy policy,

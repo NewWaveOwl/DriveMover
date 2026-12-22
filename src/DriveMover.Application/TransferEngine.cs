@@ -78,4 +78,12 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
             throw new ArgumentOutOfRangeException(nameof(request), "Bandwidth cap must be 0–10240 MiB/s and API cap 0–100 requests/s. Zero disables the cap.");
         return Math.Min(request.ParallelTransfers, request.MemoryBudgetMiB / request.BufferMiB);
     }
+
+    public static bool UsesDoubleBuffering(MigrationRequest request)
+    {
+        var parallel = ValidateResources(request);
+        return (request.Engine == EnginePreference.Rclone || request.Engine != EnginePreference.Native && RemoteLocation.IsRemote(request.SourcePath) &&
+            RemoteLocation.IsRemote(request.DestinationPath)) &&
+            2L * request.BufferMiB * parallel <= request.MemoryBudgetMiB;
+    }
 }

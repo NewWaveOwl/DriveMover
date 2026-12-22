@@ -20,6 +20,8 @@ public sealed record RcloneResponse(int ExitCode, string Output, RcloneFailure F
     }
 }
 
+public sealed record RcloneListingResponse<T>(RcloneResponse Response, IReadOnlyList<T> Entries);
+
 public sealed class RcloneException(RcloneFailure failure, TimeSpan? retryAfter = null, string? context = null) : IOException((failure switch
 {
     RcloneFailure.Missing => "Remote folder was not found.",
@@ -40,6 +42,14 @@ public interface IRcloneRunner
     IRcloneRunner WithSnapshot(RcloneReadSnapshot snapshot);
     Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
         string? input = null, Action<long>? transferred = null);
+    async Task<RcloneListingResponse<T>> ListAsync<T>(IReadOnlyList<string> args, CancellationToken token, Action<int>? discovered = null)
+    {
+        var response = await RunAsync(args, token);
+        if (response.ExitCode != 0) return new(response, []);
+        var entries = JsonSerializer.Deserialize<T[]>(response.Output) ?? throw new IOException("Invalid remote listing.");
+        discovered?.Invoke(entries.Length);
+        return new(response, entries);
+    }
     Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token);
 }
 
@@ -171,8 +181,26 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
         return await RunCoreAsync(args, token, input, transferred, password);
     }
 
+    public async Task<RcloneListingResponse<T>> ListAsync<T>(IReadOnlyList<string> args, CancellationToken token, Action<int>? discovered = null)
+    {
+        var password = credentials is null || !OperatingSystem.IsWindows() ? null : await credentials.EnsureAsync(this, configPath, token);
+        var entries = new List<T>();
+        var response = await RunCoreAsync(args, token, password: password, readOutput: async (stream, ct) =>
+        {
+            await foreach (var entry in JsonSerializer.DeserializeAsyncEnumerable<T>(stream, cancellationToken: ct))
+            {
+                if (entry is null) throw new JsonException("Invalid remote listing entry.");
+                entries.Add(entry);
+                discovered?.Invoke(entries.Count);
+            }
+            return "";
+        });
+        return new(response, response.ExitCode == 0 ? entries : []);
+    }
+
     internal async Task<RcloneResponse> RunCoreAsync(IReadOnlyList<string> args, CancellationToken token,
-        string? input = null, Action<long>? transferred = null, string? password = null, string? newPassword = null)
+        string? input = null, Action<long>? transferred = null, string? password = null, string? newPassword = null,
+        Func<Stream, CancellationToken, Task<string>>? readOutput = null)
     {
         var start = CreateStartInfo(args, password);
         if (newPassword is not null)
@@ -189,7 +217,7 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
         using (var monitor = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
             launch?.ConfirmRegistered();
-            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stdout = readOutput is null ? process.StandardOutput.ReadToEndAsync() : ReadOutputAsync(process, readOutput, token);
             var stderr = process.StandardError.ReadToEndAsync();
             var polling = rc is null ? Task.CompletedTask : PollAsync(rc, transferred!, monitor.Token);
             using var registration = token.Register(() =>
@@ -202,9 +230,12 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
                 if (input is not null) await process.StandardInput.WriteAsync(input.AsMemory(), token);
                 process.StandardInput.Close();
                 await process.WaitForExitAsync(token);
-                var output = await stdout;
                 var errors = await stderr;
                 var failure = Classify(process.ExitCode, errors);
+                string output;
+                try { output = await stdout; }
+                catch (JsonException) when (failure != RcloneFailure.None) { output = ""; }
+                catch (JsonException ex) { throw new IOException("Invalid remote listing.", ex); }
                 return new(process.ExitCode, output, failure, RetryAfter(errors));
             }
             finally
@@ -213,6 +244,26 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
                 await polling;
                 if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
             }
+        }
+    }
+
+    private static async Task<string> ReadOutputAsync(Process process, Func<Stream, CancellationToken, Task<string>> readOutput,
+        CancellationToken token)
+    {
+        var stream = process.StandardOutput.BaseStream;
+        try { return await readOutput(stream, token); }
+        catch (JsonException)
+        {
+            // A failed child can leave a partial JSON array. Drain its pipe so the
+            // exit status and stderr still determine the provider failure class.
+            await stream.CopyToAsync(Stream.Null, token);
+            throw;
+        }
+        catch
+        {
+            // A progress consumer or cancellation must never leave a blocked child.
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            throw;
         }
     }
 

@@ -98,7 +98,9 @@ public sealed class NativeTransferTests : IDisposable
         var samples = new List<MigrationProgress>();
         var verified = await _engine.VerifyPlanAsync(plan with { Files = files }, new InlineProgress(samples.Add));
         Assert.Equal(32, verified.FilesVerified);
-        Assert.Equal(32, samples.Count);
+        Assert.Equal(33, samples.Count);
+        Assert.Equal(Enumerable.Range(0, 33), samples.Select(sample => sample.Inspection!.Processed));
+        Assert.All(samples, sample => Assert.Equal(MigrationInspectionStage.VerifyingFiles, sample.Inspection!.Stage));
         Assert.All(samples, sample => Assert.Equal(plan.TotalBytes, sample.TotalBytes));
         Assert.Equal(2, files.Enumerations);
     }

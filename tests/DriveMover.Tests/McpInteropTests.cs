@@ -124,6 +124,40 @@ public sealed class McpInteropTests : IDisposable
     }
 
     [Fact]
+    public async Task McpPlanReviewsCustomBufferParallelismAndMemoryBudget()
+    {
+        var runtime = new AppRuntime(Path.Combine(_root, "state"));
+        var source = Directory.CreateDirectory(Path.Combine(_root, "source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(_root, "destination")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(source, "sample.txt"), "synthetic configuration test");
+        var profile = runtime.Agents.CreateProfile("Resource review");
+        await runtime.GrantAgentScopeAsync(profile.Id, source, true, false);
+        await runtime.GrantAgentScopeAsync(profile.Id, target, false, true);
+        runtime.Agents.SetEnabled(profile.Id, true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var client = await ConnectAsync(runtime, profile.Id, timeout.Token);
+        var invalid = await CallAsync<AgentPlanInfo>(client, "plan", timeout.Token,
+            ("source", source), ("destination", target), ("zeroLocalFileCopies", false),
+            ("bufferMiB", 64), ("parallelTransfers", 4), ("memoryBudgetMiB", 32));
+        Assert.Equal("invalid_request", invalid.ErrorCode);
+        var result = await CallAsync<AgentPlanInfo>(client, "plan", timeout.Token,
+            ("source", source), ("destination", target), ("zeroLocalFileCopies", false),
+            ("bufferMiB", 64), ("parallelTransfers", 4), ("memoryBudgetMiB", 512));
+        Assert.True(result.Ok, result.Message);
+        var plan = result.Data!;
+        Assert.Equal(64, plan.BufferMiB);
+        Assert.Equal(4, plan.ParallelTransfers);
+        Assert.Equal(4, plan.EffectiveParallelTransfers);
+        Assert.Equal(512, plan.MemoryBudgetMiB);
+        var reviewed = runtime.Agents.GetPlan(plan.PlanId);
+        Assert.Equal(64, reviewed.Plan.Request.BufferMiB);
+        Assert.Equal(4, reviewed.Plan.EffectiveParallelTransfers);
+        Assert.Equal(512, reviewed.Plan.Request.MemoryBudgetMiB);
+        Assert.Equal("approval_required", plan.Status);
+        Assert.Empty(Directory.GetFileSystemEntries(target));
+    }
+
+    [Fact]
     public async Task EasyAndProReviewedPlansUseSameWorkerAndVerification()
     {
         var runtime = new AppRuntime(Path.Combine(_root, "state"));

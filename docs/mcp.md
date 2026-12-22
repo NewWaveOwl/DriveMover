@@ -43,10 +43,12 @@ All tool names have the prefix `drivemover_v1_`. Responses are typed JSON with `
 
 `path_missing` indicates a missing source, destination or selected filesystem entry. Job listings, status and verification reports include a `recoveryWarning` when worker recovery is blocking an authorized queued migration. Authorized polling retries queue processing when recovery clears.
 
+Job status and listings expose `inspectionStage`, `inspectedEntries`, and `inspectionTotal` during scanning, comparison, folder preparation and verification. The total is null for a listing whose length is still unknown. `inspectionEstimatedTotal` is the prior reviewed count when available; `inspectionEntriesPerSecond` and `inspectionEtaSeconds` report recent inspection throughput and estimated remaining time when computable. Estimates disappear if the listing outgrows the previous count or inspection stalls. Inspection counters measure metadata checks independently of transferred and verified payload bytes.
+
 | Tool | Purpose |
 | --- | --- |
 | `discover` | List the profile's granted roots and permissions. |
-| `plan` | Prepare a copy plan for exact source and destination, optional relative selection, strict zero-local-copy mode and optional bandwidth/API limits. |
+| `plan` | Prepare a copy plan for exact source and destination, optional relative selection, strict zero-local-copy mode and optional bandwidth/API and resource limits. |
 | `submit` | Enqueue an approved plan ID. Repeated submissions return the same durable job ID. |
 | `jobs` | Page the profile's authorized job summaries using `nextCursor`. |
 | `status` | Read job state, progress, throughput and retry information. |
@@ -56,6 +58,8 @@ All tool names have the prefix `drivemover_v1_`. Responses are typed JSON with `
 | `cancel` | Stop an authorized job with explicit confirmation. |
 
 For direct cloud routes, `zeroLocalFileCopies` defaults to `true`. The strict route requires two supported direct provider endpoints and uses the existing bounded-memory streaming and verified publication engine. Filesystem copies require explicitly choosing `false` and separate source/destination grants. Cloud-mounted filesystem behavior is controlled by its provider client.
+
+The optional `bufferMiB` (1–256), `parallelTransfers` (1–16) and `memoryBudgetMiB` (up to 4096) parameters default to 8, 2 and 64. Direct cloud transfers use the reviewed buffer as their upload chunk size. Effective parallelism is limited by the RAM budget divided by the buffer size. If the budget covers two buffers for every effective worker, `doubleBuffered` is true and the next source chunk can be downloaded during the current upload. The plan response and review dialog show these settings. Agent operations use the stored reviewed settings; a local user can explicitly retune the buffer on a paused copy retry.
 
 ## Data and permissions
 

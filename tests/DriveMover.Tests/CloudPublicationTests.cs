@@ -180,12 +180,17 @@ public sealed class CloudPublicationTests : IDisposable
         Assert.Equal(3, handler.Requests.Count);
     }
 
-    [Fact]
-    public async Task GoogleResumablePublicationStreamsBoundedChunksAndRequiresAcknowledgment()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(64)]
+    public async Task GoogleResumablePublicationStreamsBoundedChunksAndRequiresAcknowledgment(int chunkMiB)
     {
-        var bytes = Enumerable.Repeat((byte)17, 1024 * 1024 + 15).ToArray();
+        var chunkSize = chunkMiB * 1024 * 1024;
+        var bytes = new byte[chunkSize + 15];
+        Array.Fill(bytes, (byte)17);
         var reader = new SyntheticReader(bytes);
         var uploaded = 0;
+        var chunks = new List<int>();
         var handler = new Handler(async (request, token) =>
         {
             if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds"))
@@ -199,7 +204,8 @@ public sealed class CloudPublicationTests : IDisposable
                 return initialized;
             }
             var chunk = await request.Content!.ReadAsByteArrayAsync(token);
-            Assert.InRange(chunk.Length, 1, 1024 * 1024);
+            Assert.InRange(chunk.Length, 1, chunkSize);
+            chunks.Add(chunk.Length);
             Assert.Equal(new ContentRangeHeaderValue(uploaded, uploaded + chunk.Length - 1, bytes.Length), request.Content.Headers.ContentRange);
             uploaded += chunk.Length;
             if (uploaded == bytes.Length) return Json("""{"id":"new-id"}""");
@@ -207,9 +213,186 @@ public sealed class CloudPublicationTests : IDisposable
             Assert.True(incomplete.Headers.TryAddWithoutValidation("Range", $"bytes=0-{uploaded - 1}"));
             return incomplete;
         });
-        await Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"), Planned("google") with { Length = bytes.Length }, 1,
+        await Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"), Planned("google") with { Length = bytes.Length }, chunkMiB,
             _ => { }, () => { }, CancellationToken.None);
         Assert.Equal(bytes.Length, uploaded);
+        Assert.Equal(new[] { chunkSize, 15 }, chunks);
+    }
+
+    [Fact]
+    public async Task DoubleBufferedGoogleUploadOverlapsReadsAndKeepsChunkContentsIntact()
+    {
+        const int chunkSize = 1024 * 1024;
+        var bytes = new byte[2 * chunkSize + 17];
+        bytes.AsSpan(0, chunkSize).Fill(11);
+        bytes.AsSpan(chunkSize, chunkSize).Fill(22);
+        bytes.AsSpan(2 * chunkSize).Fill(33);
+        var gated = new GatedSourceStream(bytes, chunkSize);
+        var reader = new SyntheticReader(bytes) { OpenStream = () => gated };
+        var uploaded = 0;
+        var handler = new Handler(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds")) return Json("""{"ids":["new-id"]}""");
+            if (request.Method == HttpMethod.Get) return Folder();
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return initialized;
+            }
+            if (uploaded == 0)
+            {
+                // Both sides would deadlock without starting the second source read
+                // before this upload. Finish that read while the first buffer is still owned by HTTP.
+                await gated.SecondReadStarted.Task.WaitAsync(token);
+                gated.AllowSecondRead.TrySetResult();
+                await gated.SecondReadFinished.Task.WaitAsync(token);
+            }
+            var chunk = await request.Content!.ReadAsByteArrayAsync(token);
+            Assert.True(chunk.AsSpan().SequenceEqual(bytes.AsSpan(uploaded, chunk.Length)));
+            Assert.Equal(new ContentRangeHeaderValue(uploaded, uploaded + chunk.Length - 1, bytes.Length), request.Content.Headers.ContentRange);
+            uploaded += chunk.Length;
+            if (uploaded == bytes.Length) return Json("""{"id":"new-id"}""");
+            var acknowledgment = new HttpResponseMessage((HttpStatusCode)308);
+            acknowledgment.Headers.TryAddWithoutValidation("Range", $"bytes=0-{uploaded - 1}");
+            return acknowledgment;
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var progress = new List<long>();
+        await Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"), Planned("google") with { Length = bytes.Length }, 1,
+            progress.Add, () => { }, timeout.Token, doubleBuffered: true);
+        Assert.Equal(bytes.Length, uploaded);
+        Assert.Equal(new long[] { chunkSize, 2 * chunkSize, bytes.Length }, progress);
+    }
+
+    [Fact]
+    public async Task DoubleBufferedUploadCancelsOutstandingReadAndPreservesProviderFailure()
+    {
+        const int chunkSize = 1024 * 1024;
+        var bytes = new byte[2 * chunkSize];
+        var gated = new GatedSourceStream(bytes, chunkSize);
+        var reader = new SyntheticReader(bytes) { OpenStream = () => gated };
+        var handler = new Handler(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds")) return Json("""{"ids":["new-id"]}""");
+            if (request.Method == HttpMethod.Get) return Folder();
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return initialized;
+            }
+            await gated.SecondReadStarted.Task.WaitAsync(token);
+            return new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}""")
+            };
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var exception = await Assert.ThrowsAsync<RcloneException>(() => Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"),
+            Planned("google") with { Length = bytes.Length }, 1, _ => { }, () => { }, timeout.Token, doubleBuffered: true));
+        Assert.Equal(RcloneFailure.Quota, exception.Failure);
+        Assert.True(gated.SecondReadCanceled.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, reader.ReadCount);
+        Assert.False(timeout.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(30)]
+    public async Task DoubleBufferedGoogleUploadNeverPublishesAnInvalidFinalChunk(int actualTail)
+    {
+        const int chunkSize = 1024 * 1024;
+        var reader = new SyntheticReader(new byte[chunkSize + actualTail]);
+        var writes = 0;
+        var handler = new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds")) return Task.FromResult(Json("""{"ids":["new-id"]}"""));
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Folder());
+            if (request.Method == HttpMethod.Post)
+            {
+                var initialized = new HttpResponseMessage(HttpStatusCode.OK);
+                initialized.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic");
+                return Task.FromResult(initialized);
+            }
+            Assert.Equal(1, ++writes);
+            Assert.Equal(new ContentRangeHeaderValue(0, chunkSize - 1, chunkSize + 15), request.Content!.Headers.ContentRange);
+            var acknowledgment = new HttpResponseMessage((HttpStatusCode)308);
+            acknowledgment.Headers.TryAddWithoutValidation("Range", $"bytes=0-{chunkSize - 1}");
+            return Task.FromResult(acknowledgment);
+        });
+        await Assert.ThrowsAnyAsync<IOException>(() => Publisher(handler, reader).PublishAsync(new("google", "drive", "drive"),
+            Planned("google") with { Length = chunkSize + 15 }, 1, _ => { }, () => { }, default, doubleBuffered: true));
+        Assert.Equal(1, writes);
+    }
+
+    [Fact]
+    public async Task DoubleBufferedYandexUploadPublishesExactStagedContent()
+    {
+        const int chunkSize = 1024 * 1024;
+        var bytes = new byte[chunkSize + 23];
+        bytes.AsSpan(0, chunkSize).Fill(37);
+        bytes.AsSpan(chunkSize).Fill(58);
+        var hash = Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
+        var gated = new GatedSourceStream(bytes, chunkSize);
+        var reader = new SyntheticReader(bytes) { OpenStream = () => gated };
+        var uploaded = false;
+        var published = false;
+        string? stage = null;
+        var handler = new Handler(async (request, token) =>
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "uploader.dst.yandex.net")
+            {
+                var receiving = request.Content!.ReadAsByteArrayAsync(token);
+                await gated.SecondReadStarted.Task.WaitAsync(token);
+                gated.AllowSecondRead.TrySetResult();
+                Assert.True((await receiving).AsSpan().SequenceEqual(bytes));
+                uploaded = true;
+                return new HttpResponseMessage(HttpStatusCode.Created);
+            }
+            var query = ParseQuery(uri);
+            if (uri.AbsolutePath.EndsWith("/upload"))
+            {
+                stage = query["path"];
+                return Json("""{"href":"https://uploader.dst.yandex.net/upload-target/synthetic"}""");
+            }
+            if (uri.AbsolutePath.EndsWith("/move"))
+            {
+                Assert.True(uploaded);
+                Assert.Equal(stage, query["from"]);
+                Assert.Equal("false", query["overwrite"]);
+                published = true;
+                return new HttpResponseMessage(HttpStatusCode.Created);
+            }
+            Assert.Equal(stage, query["path"]);
+            return Json(JsonSerializer.Serialize(new { type = "file", size = bytes.Length, md5 = hash }));
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await Publisher(handler, reader).PublishAsync(new("yandex", "yandex", ""), Planned("yandex") with
+        {
+            Length = bytes.Length, SourceHashes = new Dictionary<string, string> { ["md5"] = hash }
+        }, 1, _ => { }, () => { }, timeout.Token, doubleBuffered: true);
+        Assert.True(published);
+    }
+
+    private sealed class GatedSourceStream(byte[] bytes, int chunkSize) : MemoryStream(bytes, writable: false)
+    {
+        public TaskCompletionSource SecondReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource AllowSecondRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondReadFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource SecondReadCanceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position != chunkSize) return await base.ReadAsync(buffer, cancellationToken);
+            SecondReadStarted.TrySetResult();
+            try { await AllowSecondRead.Task.WaitAsync(cancellationToken); }
+            catch (OperationCanceledException) { SecondReadCanceled.TrySetResult(); throw; }
+            var count = await base.ReadAsync(buffer, cancellationToken);
+            SecondReadFinished.TrySetResult();
+            return count;
+        }
     }
 
     private static Dictionary<string, string> ParseQuery(Uri uri) => uri.Query.TrimStart('?')
@@ -221,13 +404,104 @@ public sealed class CloudPublicationTests : IDisposable
 
     private static HttpResponseMessage Folder() => Json("""{"files":[{"id":"folder-id","mimeType":"application/vnd.google-apps.folder"}]}""");
 
+    [Fact]
+    public async Task GoogleFolderPreparationBatchesSiblingsAndChecksIndependentParentsConcurrently()
+    {
+        var reader = new SyntheticReader();
+        var lookups = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var independent = 0;
+        var bothParents = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var handler = new Handler(async (request, token) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var query = ParseQuery(request.RequestUri!)["q"];
+            lookups.Add(query);
+            if (query.StartsWith("'root'", StringComparison.Ordinal))
+                return Json("""{"files":[{"name":"a","id":"a-id","mimeType":"application/vnd.google-apps.folder"},{"name":"b","id":"b-id","mimeType":"application/vnd.google-apps.folder"}]}""");
+            Assert.True(query.StartsWith("'a-id'", StringComparison.Ordinal) || query.StartsWith("'b-id'", StringComparison.Ordinal));
+            if (Interlocked.Increment(ref independent) == 2) bothParents.TrySetResult();
+            await bothParents.Task.WaitAsync(token);
+            return Json("""{"files":[{"name":"one","id":"one-id","mimeType":"application/vnd.google-apps.folder"},{"name":"two","id":"two-id","mimeType":"application/vnd.google-apps.folder"}]}""");
+        });
+        var publisher = Publisher(handler, reader);
+        var connection = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(connection, timeout.Token);
+        var paths = new[] { "", "a", "b", "a/one", "a/two", "b/one", "b/two" }.Select(path => new RemoteLocation("google", path)).ToArray();
+        var completed = 0;
+        await publisher.PrepareDirectoriesAsync(connection, paths, binding, 2, () => Interlocked.Increment(ref completed), timeout.Token);
+        Assert.Equal(paths.Length, completed);
+        Assert.Equal(3, lookups.Count);
+        Assert.Equal(2, independent);
+    }
+
+    [Fact]
+    public async Task PersistentFolderReservationSurvivesInterruptionAndIsRevalidatedBeforeCreation()
+    {
+        var reader = new SyntheticReader();
+        var cache = Path.Combine(_root, "folder-metadata.json");
+        var config = Path.Combine(_root, "synthetic.conf");
+        File.WriteAllText(config, "");
+        var generated = 0;
+        var created = false;
+        var interrupted = true;
+        var handler = new Handler(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generateIds"))
+            {
+                generated++;
+                return Json("""{"ids":["reserved-id"]}""");
+            }
+            if (request.Method == HttpMethod.Get)
+                return created ? Json("""{"files":[{"id":"reserved-id","mimeType":"application/vnd.google-apps.folder"}]}""") : Json("""{"files":[]}""");
+            Assert.Equal(HttpMethod.Post, request.Method);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Assert.Equal("reserved-id", body.RootElement.GetProperty("id").GetString());
+            if (interrupted) throw new OperationCanceledException();
+            created = true;
+            return Json("""{"id":"reserved-id"}""");
+        });
+        var client = new HttpClient(handler);
+        CloudPublisher Open() => new(reader, new CloudConnections(reader, config), client, () => cache);
+        var destination = new CloudConnection("google", "drive", "drive");
+        var first = Open();
+        var binding = await first.GetAccountBindingAsync(destination, default);
+        RemoteLocation[] folders = [new("google", "sensitive-folder-name")];
+        await Assert.ThrowsAsync<OperationCanceledException>(() => first.PrepareDirectoriesAsync(destination, folders, binding, 1, () => { }, default));
+        var stored = await File.ReadAllTextAsync(cache);
+        Assert.DoesNotContain("sensitive-folder-name", stored);
+        Assert.Contains("reserved-id", stored);
+        interrupted = false;
+        await Open().PrepareDirectoriesAsync(destination, folders, binding, 1, () => { }, default);
+        Assert.True(created);
+        Assert.Equal(1, generated);
+        Assert.Contains("\"Pending\":false", await File.ReadAllTextAsync(cache));
+    }
+
+    [Fact]
+    public async Task BatchFolderPreparationRejectsDuplicateNamesBeforeCreatingChildren()
+    {
+        var reader = new SyntheticReader();
+        var handler = new Handler((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Task.FromResult(Json("""{"files":[{"name":"a","id":"a-id","mimeType":"application/vnd.google-apps.folder"},{"name":"a","id":"other-id","mimeType":"application/vnd.google-apps.folder"}]}"""));
+        });
+        var publisher = Publisher(handler, reader);
+        var connection = new CloudConnection("google", "drive", "drive");
+        var binding = await publisher.GetAccountBindingAsync(connection, default);
+        var error = await Assert.ThrowsAsync<RcloneException>(() => publisher.PrepareDirectoriesAsync(connection,
+            [new("google", "a"), new("google", "b")], binding, 2, () => { }, default));
+        Assert.Equal(RcloneFailure.Conflict, error.Failure);
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
         Func<string, string?>? accountIdentity = null, Func<string, string?>? appRootIdentity = null) : HttpMessageHandler
     {
         public List<string> Requests { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            lock (Requests) Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
             if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath is "/drive/v3/about" or "/v1/disk")
             {
                 var access = request.Headers.Authorization?.Parameter ?? throw new InvalidOperationException("Missing synthetic authorization.");
@@ -249,6 +523,7 @@ public sealed class CloudPublicationTests : IDisposable
 
     private sealed class SyntheticReader(byte[]? content = null) : IRcloneRunner
     {
+        public Func<Stream>? OpenStream { get; init; }
         public string Account { get; set; } = "synthetic";
         public string AppFolder { get; set; } = "false";
         public string RootFolderId { get; set; } = "";
@@ -286,7 +561,7 @@ public sealed class CloudPublicationTests : IDisposable
                 Assert.Equal("source", snapshot.Name);
                 Assert.Equal(snapshot.Name, source.Name);
                 owner.ReadCount++;
-                using var stream = new MemoryStream(owner.Bytes, writable: false);
+                using var stream = owner.OpenStream?.Invoke() ?? new MemoryStream(owner.Bytes, writable: false);
                 await consume(stream, token);
             }
         }

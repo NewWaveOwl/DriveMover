@@ -47,12 +47,64 @@ public sealed class RcloneTests : IDisposable
     }
 
     [Fact]
+    public async Task DirectCloudHonorsReviewedBufferAndResourceLimits()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var request = Request with { BufferMiB = 64, ParallelTransfers = 4, MemoryBudgetMiB = 512 };
+        var plan = await engine.PlanAsync(request);
+        Assert.Equal(4, plan.EffectiveParallelTransfers);
+        Assert.True(plan.Request.ZeroLocalFileCopies);
+        var result = await engine.ExecutePlanAsync(plan);
+        Assert.True(result.ProviderVerified);
+        Assert.Equal(64, runner.LastChunkMiB);
+        Assert.True(runner.LastDoubleBuffered);
+        Assert.Single(runner.Published);
+
+        var constrained = await engine.PlanAsync(request with { BufferMiB = 256, ParallelTransfers = 16 });
+        Assert.Equal(2, constrained.EffectiveParallelTransfers);
+        Assert.False(MigrationRouter.UsesDoubleBuffering(constrained.Request));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MigrationRouter.ValidateResources(request with { BufferMiB = 257 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MigrationRouter.ValidateResources(request with { MemoryBudgetMiB = 32 }));
+    }
+
+    [Fact]
+    public async Task DirectCloudReportsScanComparisonFolderAndVerificationProgress()
+    {
+        var runner = new FakeRunner();
+        var engine = Engine(runner);
+        var plan = await engine.PlanAsync(Request);
+        Assert.Equal(3, plan.SourceListingEntries);
+        Assert.Equal(2, plan.DestinationListingEntries);
+        Assert.Equal(4, plan.ProjectedDestinationListingEntries);
+        var samples = new List<MigrationProgress>();
+        var result = await engine.ExecutePlanAsync(plan, new InlineProgress(samples.Add));
+        Assert.True(result.ProviderVerified);
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Scanning &&
+            sample.Inspection is { Stage: MigrationInspectionStage.ListingSource, Processed: 3, Total: null, EstimatedTotal: 3 } && sample.TransferredBytes == 0);
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Scanning &&
+            sample.Inspection is { Stage: MigrationInspectionStage.ListingDestination, Processed: 2, Total: null, EstimatedTotal: 2 });
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.CheckingEntries, Processed: 3, Total: 3 });
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.PreparingFolders, Processed: 2, Total: 2 });
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Copying && sample.Inspection is null);
+        Assert.Contains(samples, sample => sample.Phase == MigrationPhase.Verifying &&
+            sample.Inspection is { Stage: MigrationInspectionStage.VerifyingFiles, Processed: 2, Total: 2 } && sample.VerifiedFiles == 2);
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.VerifyingFolders, Processed: 1, Total: 1 });
+        Assert.Equal(MigrationPhase.Completed, samples[^1].Phase);
+        Assert.Null(samples[^1].Inspection);
+    }
+
+    [Fact]
     public async Task ReportsHashMismatchAndNeverReplacesExistingFile()
     {
         var runner = new FakeRunner { WrongCopiedHash = true };
         var engine = Engine(runner);
-        var result = await engine.CopyAsync(Request);
+        var plan = await engine.PlanAsync(Request);
+        var samples = new List<MigrationProgress>();
+        var result = await engine.ExecutePlanAsync(plan, new InlineProgress(samples.Add));
         Assert.Equal(1, result.FilesVerified);
+        Assert.Contains(samples, sample => sample.Inspection is { Stage: MigrationInspectionStage.VerifyingFiles, Processed: 2, Total: 2 }
+            && sample.VerifiedFiles == 1);
         Assert.Single(result.VerificationIssues!);
         var later = await engine.PlanAsync(Request);
         Assert.False(later.CanStart);
@@ -91,9 +143,16 @@ public sealed class RcloneTests : IDisposable
             await worker.CancelAsync(id, true, timeout.Token);
             await Wait(id, JobState.Stopped);
             runner.BlockPublication = false;
-            await worker.ResumeAsync(id, timeout.Token);
+            await Assert.ThrowsAsync<IOException>(() => worker.ResumeWithBufferAsync(id, 257, timeout.Token));
+            await worker.ResumeWithBufferAsync(id, 128, timeout.Token);
             var verified = await Wait(id, JobState.Verified);
             Assert.Equal(2, verified.Result!.FilesVerified);
+            Assert.Equal(128, verified.Request.BufferMiB);
+            Assert.Equal(128, runner.LastChunkMiB);
+            var tunedPlan = await worker.GetPlanAsync(id, timeout.Token);
+            Assert.Equal(plan.Files.Select(file => file.RelativePath), tunedPlan.Files.Select(file => file.RelativePath));
+            Assert.Equal(plan.SourceAccountBinding, tunedPlan.SourceAccountBinding);
+            Assert.Equal(plan.DestinationAccountBinding, tunedPlan.DestinationAccountBinding);
             Assert.Single(runner.Published);
             await worker.VerifyAsync(id, timeout.Token);
             var verifiedAgain = await Wait(id, JobState.Verified);
@@ -274,6 +333,13 @@ public sealed class RcloneTests : IDisposable
         Assert.NotEqual(0, baseline.ExitCode);
         var error = await Assert.ThrowsAsync<RcloneException>(() => runner.ReadFileAsync(source, async (stream, ct) => await stream.ReadExactlyAsync(new byte[256], ct), default));
         Assert.Equal(baseline.Failure, error.Failure);
+        var missingRoot = new RemoteLocation("syntheticlocal", Path.Combine(_root, "missing").Replace('\\', '/'));
+        string[] listArgs = ["lsjson", missingRoot.Argument, "--recursive", "--hash"];
+        var baselineListing = await runner.RunAsync(listArgs, default);
+        var failedListing = await runner.ListAsync<JsonElement>(listArgs, default);
+        Assert.NotEqual(0, baselineListing.ExitCode);
+        Assert.Equal(baselineListing.Failure, failedListing.Response.Failure);
+        Assert.Empty(failedListing.Entries);
         var shortFile = Path.Combine(_root, "short.txt");
         await File.WriteAllTextAsync(shortFile, "short");
         var shorter = new RemoteLocation("syntheticlocal", shortFile.Replace('\\', '/'));
@@ -289,6 +355,7 @@ public sealed class RcloneTests : IDisposable
         var first = Directory.CreateDirectory(Path.Combine(_root, "reviewed-source"));
         var second = Directory.CreateDirectory(Path.Combine(_root, "changed-source"));
         await File.WriteAllTextAsync(Path.Combine(first.FullName, "file.txt"), "AAA");
+        await File.WriteAllTextAsync(Path.Combine(first.FullName, "second file.txt"), "CCC");
         await File.WriteAllTextAsync(Path.Combine(second.FullName, "file.txt"), "BBB");
         var config = Path.Combine(_root, "dedicated-test.conf");
         var remote = new RemoteLocation("syntheticremote", "file.txt");
@@ -310,6 +377,14 @@ public sealed class RcloneTests : IDisposable
         Assert.Equal("AAA", System.Text.Encoding.UTF8.GetString(streamed.ToArray()));
         var listing = await bound.RunAsync(["lsjson", remote.Name + ":", "--recursive", "--hash"], default);
         listing.RequireSuccess();
+        var counts = new List<int>();
+        var incremental = await bound.ListAsync<JsonElement>(["lsjson", remote.Name + ":", "--recursive", "--hash"], default, counts.Add);
+        incremental.Response.RequireSuccess();
+        Assert.Equal([1, 2], counts);
+        var expectedEntries = JsonSerializer.Deserialize<JsonElement[]>(listing.Output)!.OrderBy(entry => entry.GetProperty("Path").GetString()).ToArray();
+        var actualEntries = incremental.Entries.OrderBy(entry => entry.GetProperty("Path").GetString()).ToArray();
+        Assert.Equal(new[] { "file.txt", "second file.txt" }, actualEntries.Select(entry => entry.GetProperty("Path").GetString()));
+        Assert.All(expectedEntries.Zip(actualEntries), pair => Assert.True(JsonElement.DeepEquals(pair.First, pair.Second)));
         var hash = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes("AAA")));
         Assert.Contains(hash, listing.Output, StringComparison.OrdinalIgnoreCase);
         await Assert.ThrowsAsync<IOException>(() => bound.RunAsync(["mkdir", remote.Name + ":new"], default));
@@ -449,6 +524,11 @@ public sealed class RcloneTests : IDisposable
         }
     }
 
+    private sealed class InlineProgress(Action<MigrationProgress> report) : IProgress<MigrationProgress>
+    {
+        public void Report(MigrationProgress value) => report(value);
+    }
+
     private sealed record FakeEntry(string Path, long Size, bool IsDir, Dictionary<string, string>? Hashes, string? MimeType = null)
     {
         public DateTime ModTime => new(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -461,6 +541,8 @@ public sealed class RcloneTests : IDisposable
         public List<FakeEntry> Destination { get; } = [File("same.txt", "samehash"), File("extra.txt", "extra")];
         public List<string[]> Commands { get; } = [];
         public List<PlannedFile> Published { get; } = [];
+        public int LastChunkMiB { get; private set; }
+        public bool LastDoubleBuffered { get; private set; }
         public int PublicationAttempts { get; private set; }
         public bool WrongCopiedHash { get; init; }
         public bool DuplicateAfterPublication { get; init; }
@@ -521,10 +603,12 @@ public sealed class RcloneTests : IDisposable
             (await RunAsync(["mkdir", directory.Argument], token)).RequireSuccess();
         }
 
-        public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null)
+        public async Task PublishAsync(CloudConnection destination, PlannedFile file, int chunkMiB, Action<long> progress, Action retrying, CancellationToken token, string? expectedBinding = null, string? expectedSourceBinding = null, bool doubleBuffered = false)
         {
             Assert.Equal(AccountBinding, expectedBinding);
             Assert.Equal(SourceBinding, expectedSourceBinding);
+            LastChunkMiB = chunkMiB;
+            LastDoubleBuffered = doubleBuffered;
             token.ThrowIfCancellationRequested();
             PublicationStarted.TrySetResult();
             if (BlockPublication) await Task.Delay(Timeout.InfiniteTimeSpan, token);

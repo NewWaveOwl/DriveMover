@@ -6,7 +6,8 @@ namespace DriveMover.Infrastructure;
 
 public sealed record AppSettings(EnginePreference Engine = EnginePreference.Automatic, int BufferMiB = 64,
     int ParallelTransfers = 1, int MemoryBudgetMiB = 256, bool ZeroLocalFileCopies = false,
-    int BandwidthLimitMiB = 0, int ApiRequestsPerSecond = 0, bool EasyMode = true, bool ModeSelected = false)
+    int BandwidthLimitMiB = 0, int ApiRequestsPerSecond = 0, bool EasyMode = true, bool ModeSelected = false,
+    bool PersistFolderMetadata = false)
 {
     public void Validate()
     {

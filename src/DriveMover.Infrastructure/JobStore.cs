@@ -8,7 +8,8 @@ public enum JobState { Queued, Running, Paused, Verified, Unverified, Failed, Bl
 
 public sealed record JobTelemetry(DateTimeOffset At, int Attempt, MigrationPhase Phase, long SentBytes,
     long VerifiedBytes, long DiscoveredBytes, double BytesPerSecond, double? EtaSeconds, int RetryCount,
-    DateTimeOffset? RetryAt, long ThrottleWaits, int ErrorCount);
+    DateTimeOffset? RetryAt, long ThrottleWaits, int ErrorCount,
+    double? InspectionEntriesPerSecond = null, double? InspectionEtaSeconds = null);
 
 public sealed record StoredJob(Guid Id, MigrationPlan Plan, JobState State, MigrationProgress Progress,
     MigrationResult? Result = null, string? Error = null, int Attempt = 0, JobTelemetry? Telemetry = null, bool VerifyOnly = false,
@@ -259,7 +260,7 @@ public sealed class JobStore
         return new(Read<VerifiedFile>("$.VerifiedItems"), Read<PlanIssue>("$.VerificationIssues"));
     }
 
-    public void Save(StoredJob job, bool recordAttempt = true)
+    public void Save(StoredJob job, bool recordAttempt = true, bool replaceResourceSettings = false)
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
@@ -295,6 +296,15 @@ public sealed class JobStore
             command.Parameters.AddWithValue("$agentProfile", (object?)job.AgentProfileId?.ToString() ?? DBNull.Value);
             command.Parameters.AddWithValue("$agentRevision", (object?)job.AgentRevision ?? DBNull.Value);
             command.Parameters.AddWithValue("$agentName", (object?)job.AgentName ?? DBNull.Value);
+            command.ExecuteNonQuery();
+        }
+        else if (replaceResourceSettings)
+        {
+            // Only the explicit local retry operation can tune the buffer. The
+            // reviewed paths, account bindings, file snapshots and policy remain intact.
+            command.CommandText = "UPDATE jobs SET plan=$plan, request_summary=$requestSummary WHERE id=$id;";
+            command.Parameters.AddWithValue("$plan", JsonSerializer.Serialize(job.Plan));
+            command.Parameters.AddWithValue("$requestSummary", JsonSerializer.Serialize(job.Plan.Request with { Filter = null, SelectedRelativePaths = null }));
             command.ExecuteNonQuery();
         }
         if (recordAttempt && job.State != JobState.Queued) SaveAttempt(command, job.Attempt);
