@@ -445,7 +445,7 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         {
             State = stop ? JobState.Stopping : JobState.Pausing,
             Progress = active.Current.Progress with { Phase = stop ? MigrationPhase.Stopping : MigrationPhase.Pausing },
-            Telemetry = active.Current.Telemetry is { } sample ? sample with { BytesPerSecond = 0, EtaSeconds = null } : null
+            Telemetry = active.Current.Telemetry is { } sample ? sample with { BytesPerSecond = 0, FilesPerSecond = 0, EtaSeconds = null } : null
         };
         store.Save(active.Current);
         active.CancellationTask ??= CancelSafelyAsync(active.Cancellation);
@@ -582,30 +582,23 @@ public sealed class WorkerHost(AppRuntime runtime, DriveMover.Application.Migrat
         public Task? CancellationTask { get; set; }
         public Stopwatch Clock { get; } = Stopwatch.StartNew();
         public TimeSpan LastCheckpoint { get; private set; }
-        private long _lastSent;
-        private double _rate;
+        private readonly DriveMover.Application.TransferRateTracker _rates = new();
         private readonly DriveMover.Application.InspectionRateTracker _inspectionRate = new();
 
         public JobTelemetry Sample(MigrationProgress progress, bool terminal, int errorCount = 0)
         {
             var elapsed = Clock.Elapsed;
             var sent = progress.SentBytes ?? progress.ActualBytesCopied ?? 0;
-            var seconds = (elapsed - LastCheckpoint).TotalSeconds;
-            if (progress.Phase == MigrationPhase.Copying && !terminal && seconds >= 0.1)
-            {
-                var latest = Math.Max(0, sent - _lastSent) / seconds;
-                _rate = _rate <= 0 ? latest : 0.65 * _rate + 0.35 * latest;
-            }
-            else if (terminal || progress.Phase != MigrationPhase.Copying) _rate = 0;
-            _lastSent = sent;
+            var rates = !terminal && progress.Phase is MigrationPhase.Copying or MigrationPhase.Retrying
+                ? _rates.Observe(elapsed, sent, progress.TransferredBytes, progress.PublishedFiles, progress.TotalBytes)
+                : default;
             LastCheckpoint = elapsed;
-            var eta = _rate > 0 && progress.TotalBytes > progress.TransferredBytes
-                ? (double?)(progress.TotalBytes - progress.TransferredBytes) / _rate : null;
             var inspectionRate = _inspectionRate.Observe(progress.Phase, terminal ? null : progress.Inspection, Current.Attempt, elapsed);
             var inspectionEta = DriveMover.Application.InspectionRateTracker.RemainingSeconds(progress.Inspection, inspectionRate);
             return new(DateTimeOffset.UtcNow, Current.Attempt, progress.Phase, sent,
                 progress.VerifiedBytes ?? 0, Math.Max(ReviewedBytes, progress.TotalBytes),
-                _rate, eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount, inspectionRate, inspectionEta);
+                rates.Speed, rates.Eta, progress.RetryCount, progress.RetryAt, progress.ThrottleWaits, errorCount,
+                inspectionRate, inspectionEta, rates.Files, progress.ApiWaitSeconds);
         }
     }
 

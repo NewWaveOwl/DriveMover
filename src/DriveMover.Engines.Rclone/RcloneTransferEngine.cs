@@ -11,7 +11,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
     public bool SupportsZeroLocalFileCopies => true;
 
     private sealed record Entry(string Path, long Size, DateTime ModTime, bool IsDir,
-        Dictionary<string, string>? Hashes, string? MimeType);
+        Dictionary<string, string>? Hashes, string? MimeType, string? ID = null);
     private sealed class DuplicateRemotePathException(string path) : IOException("Remote contains duplicate paths. Resolve duplicate names before migration.")
     {
         public string RemotePath { get; } = path;
@@ -87,10 +87,13 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new IOException("Google Drive destination requires write authorization.");
         var sourceRead = await publisher.BindReadAsync(from, expectedSourceBinding, cancellationToken);
         var destinationRead = await publisher.BindReadAsync(to, expectedDestinationBinding, cancellationToken);
+        var listingStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var sourceReader = runner.WithSnapshot(sourceRead.Snapshot);
-        var destinationReader = runner.WithSnapshot(destinationRead.Snapshot);
         var sourceEntries = await ListAsync(sourceReader, source, false, cancellationToken,
             count => inspection?.Invoke(new(MigrationInspectionStage.ListingSource, count)));
+        if (System.Diagnostics.Stopwatch.GetElapsedTime(listingStart) >= TimeSpan.FromMinutes(1))
+            destinationRead = await publisher.BindReadAsync(to, destinationRead.AccountBinding, cancellationToken);
+        var destinationReader = runner.WithSnapshot(destinationRead.Snapshot);
         var destinationEntries = await ListAsync(destinationReader, destination, true, cancellationToken,
             count => inspection?.Invoke(new(MigrationInspectionStage.ListingDestination, count)));
         var filter = request.Filter ?? new();
@@ -147,7 +150,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             if (disposition == FileDisposition.Conflict)
                 issues.Add(new(entry.Path, "Destination exists and could not be established as identical."));
             files.Add(new(entry.Path, source.Child(entry.Path).ToString(), destination.Child(entry.Path).ToString(),
-                entry.Size, entry.ModTime.ToUniversalTime(), disposition, common, entry.Hashes));
+                entry.Size, entry.ModTime.ToUniversalTime(), disposition, common, entry.Hashes) { SourceObjectId = from.Provider == "drive" ? entry.ID : null });
         }
         inspection?.Invoke(new(MigrationInspectionStage.CheckingEntries, compared, sourceEntries.Count));
 
@@ -209,12 +212,14 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var alreadyVerified = fresh.Files.Where(file => file.Disposition == FileDisposition.Identical).Sum(file => file.Length);
         var identicalFiles = fresh.IdenticalFiles;
         long copied = 0;
+        var published = 0;
         var retries = 0;
         DateTimeOffset? retryAt = null;
         void Report(MigrationPhase phase, long bytes, int verified = 0, MigrationInspectionProgress? inspection = null) =>
             progress?.Report(new(phase, total, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
                 VerifiedBytes: alreadyVerified, SentBytes: TransferLimits.Sent, RetryAt: retryAt, RetryCount: retries,
-                ThrottleWaits: TransferLimits.Waits, Inspection: inspection));
+                ThrottleWaits: TransferLimits.Waits, Inspection: inspection,
+                PublishedFiles: published, ApiWaitSeconds: TransferLimits.ApiWaitSeconds));
         // Directories are created without replacing objects, before provider-native create-only publication.
         var foldersPrepared = 0;
         var folderTotal = fresh.DestinationDirectories.Count + 1;
@@ -223,7 +228,8 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             new(MigrationInspectionStage.PreparingFolders, foldersPrepared, folderTotal));
         ReportFolders();
         var directories = new[] { destination }.Concat(fresh.DestinationDirectories.OrderBy(path => path.Length).Select(RemoteLocation.Parse)).ToArray();
-        await publisher.PrepareDirectoriesAsync(targetConnection, directories, plan.DestinationAccountBinding, fresh.EffectiveParallelTransfers,
+        var copy = publisher.ForCopy(sourceConnection);
+        await copy.PrepareDirectoriesAsync(targetConnection, directories, plan.DestinationAccountBinding, fresh.EffectiveParallelTransfers,
             () => { lock (folderProgressLock) { foldersPrepared++; ReportFolders(); } }, cancellationToken);
         Report(MigrationPhase.Copying, alreadyVerified, identicalFiles);
 
@@ -252,7 +258,7 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                     Report(MigrationPhase.Copying, Math.Min(total, alreadyVerified + copied), identicalFiles);
                 }
             }
-            await publisher.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
+            await copy.PublishAsync(targetConnection, file, chunk, OnProgress, () =>
             {
                 lock (progressLock)
                 {
@@ -261,7 +267,11 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
                     Report(MigrationPhase.Retrying, alreadyVerified + copied, identicalFiles);
                 }
             }, token, plan.DestinationAccountBinding, plan.SourceAccountBinding, doubleBuffered);
-            OnProgress(file.Length);
+            lock (progressLock)
+            {
+                published++;
+                OnProgress(file.Length);
+            }
         });
         }
         catch (Exception ex) when (cancellationToken.IsCancellationRequested)
@@ -296,15 +306,19 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         var targetConnection = await connections.RequireAsync(destination.Name, cancellationToken);
         void Report(MigrationPhase phase, long bytes, int verified = 0, MigrationInspectionProgress? inspection = null) =>
             progress?.Report(new(phase, total, bytes, plan.Files.Count, verified, ActualBytesCopied: copied,
-                VerifiedBytes: bytes, SentBytes: sent, RetryCount: retries, ThrottleWaits: TransferLimits.Waits, Inspection: inspection));
+                VerifiedBytes: bytes, SentBytes: sent, RetryCount: retries, ThrottleWaits: TransferLimits.Waits, Inspection: inspection,
+                ApiWaitSeconds: TransferLimits.ApiWaitSeconds));
         Report(MigrationPhase.Verifying, 0);
         Dictionary<string, Entry> afterSource, afterDestination;
         try
         {
             var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
             var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
+            var listingStart = System.Diagnostics.Stopwatch.GetTimestamp();
             afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken,
                 count => Report(MigrationPhase.Verifying, 0, inspection: new(MigrationInspectionStage.ListingSource, count, EstimatedTotal: plan.ReviewedSourceEntries)));
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(listingStart) >= TimeSpan.FromMinutes(1))
+                verifiedDestination = await publisher.BindReadAsync(targetConnection, verifiedDestination.AccountBinding, cancellationToken);
             try
             {
                 afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken,
