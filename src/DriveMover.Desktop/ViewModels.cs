@@ -248,11 +248,7 @@ public sealed class MainViewModel : Bindable
             try
             {
                 var saved = _runtime.Settings.Load();
-                DefaultBufferMiB = saved.BufferMiB; DefaultParallelTransfers = saved.ParallelTransfers;
-                DefaultMemoryBudgetMiB = saved.MemoryBudgetMiB; DefaultEngine = saved.Engine;
-                DefaultZeroCopies = saved.ZeroLocalFileCopies; DefaultBandwidth = saved.BandwidthLimitMiB;
-                DefaultApiRate = saved.ApiRequestsPerSecond; _easyMode = saved.EasyMode;
-                PersistFolderMetadata = saved.PersistFolderMetadata;
+                ApplyLoadedSettings(saved);
                 NeedsModeChoice = !saved.ModeSelected;
             }
             catch (IOException ex) { Notice = ex.Message; }
@@ -302,6 +298,40 @@ public sealed class MainViewModel : Bindable
     public int DefaultBandwidth { get; set; }
     public int DefaultApiRate { get; set; }
     public bool PersistFolderMetadata { get; set; }
+    public bool NotifyOnCompletion { get; set; }
+    public bool NotifyOnFailure { get; set; }
+    public bool EnableDiskStaging { get; set; }
+    public string? DefaultStagingDirectory { get; set; }
+    public int DefaultStagingBudgetMiB { get; set; }
+
+    public void ReloadSavedPreferences()
+    {
+        if (Preview || _runtime is null) return;
+        try
+        {
+            ApplyLoadedSettings(_runtime.Settings.Load());
+            Notify(string.Empty);
+        }
+        catch (IOException ex) { Notice = ex.Message; }
+    }
+
+    private void ApplyLoadedSettings(AppSettings saved)
+    {
+        DefaultBufferMiB = saved.BufferMiB;
+        DefaultParallelTransfers = saved.ParallelTransfers;
+        DefaultMemoryBudgetMiB = saved.MemoryBudgetMiB;
+        DefaultEngine = saved.Engine;
+        DefaultZeroCopies = saved.ZeroLocalFileCopies;
+        DefaultBandwidth = saved.BandwidthLimitMiB;
+        DefaultApiRate = saved.ApiRequestsPerSecond;
+        _easyMode = saved.EasyMode;
+        PersistFolderMetadata = saved.PersistFolderMetadata;
+        NotifyOnCompletion = saved.NotifyOnCompletion;
+        NotifyOnFailure = saved.NotifyOnFailure;
+        EnableDiskStaging = saved.EnableDiskStaging;
+        DefaultStagingDirectory = saved.StagingDirectory;
+        DefaultStagingBudgetMiB = saved.StagingBudgetMiB;
+    }
     private bool _easyMode = true;
     public bool NeedsModeChoice { get; private set; }
     public bool EasyMode => _easyMode;
@@ -326,8 +356,11 @@ public sealed class MainViewModel : Bindable
         if (Preview) return;
         try
         {
+            var enableStaging = !DefaultZeroCopies && DefaultEngine is not (EnginePreference.Rclone or EnginePreference.DirectCloud) && EnableDiskStaging;
             Runtime.Settings.Save(new(DefaultEngine, DefaultBufferMiB, DefaultParallelTransfers, DefaultMemoryBudgetMiB,
-                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice, PersistFolderMetadata));
+                DefaultZeroCopies, DefaultBandwidth, DefaultApiRate, EasyMode, !NeedsModeChoice, PersistFolderMetadata,
+                NotifyOnCompletion, NotifyOnFailure, enableStaging, DefaultStagingDirectory,
+                enableStaging ? DefaultStagingBudgetMiB : 0));
             Notice = "Transfer preferences saved.";
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { Notice = ex.Message; }
@@ -469,12 +502,18 @@ public sealed class MainViewModel : Bindable
         await SourceExplorer.OpenAsync(path);
     }
 
-    public MigrationRequest SetupDefaults(bool fromExplorer = false) =>
-        new(fromExplorer ? SourceExplorer.CurrentPath ?? "" : "", fromExplorer ? DestinationExplorer.CurrentPath ?? "" : "",
+    public MigrationRequest SetupDefaults(bool fromExplorer = false)
+    {
+        var useStaging = !DefaultZeroCopies && EnableDiskStaging && !string.IsNullOrWhiteSpace(DefaultStagingDirectory) &&
+            DefaultStagingBudgetMiB > 0 && DefaultEngine is not (EnginePreference.Rclone or EnginePreference.DirectCloud);
+        return new(fromExplorer ? SourceExplorer.CurrentPath ?? "" : "", fromExplorer ? DestinationExplorer.CurrentPath ?? "" : "",
             DefaultBufferMiB, DefaultZeroCopies, DefaultEngine, ParallelTransfers: DefaultParallelTransfers,
             MemoryBudgetMiB: DefaultMemoryBudgetMiB,
             SelectedRelativePaths: fromExplorer ? SourceExplorer.SelectedRelativePaths : null,
-            BandwidthLimitMiB: DefaultBandwidth, ApiRequestsPerSecond: DefaultApiRate);
+            BandwidthLimitMiB: DefaultBandwidth, ApiRequestsPerSecond: DefaultApiRate,
+            StagingDirectory: useStaging ? DefaultStagingDirectory : null,
+            StagingBudgetMiB: useStaging ? DefaultStagingBudgetMiB : 0);
+    }
 
     public async Task StartAsync(MigrationPlan plan)
     {

@@ -46,6 +46,8 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
 
         if (request.ZeroLocalFileCopies && !engine.SupportsZeroLocalFileCopies)
             throw new NotSupportedException("Zero Local File Copies requires a direct cloud engine. Mounted drives may cache data.");
+        if (!string.IsNullOrWhiteSpace(request.StagingDirectory) && requested != EnginePreference.Native)
+            throw new NotSupportedException("Temporary disk staging is supported only for native filesystem migrations. Direct cloud engines stream in RAM.");
 
         if (requested == EnginePreference.Rclone && (!RemoteLocation.IsRclone(request.SourcePath) || !RemoteLocation.IsRclone(request.DestinationPath)))
             throw new NotSupportedException("Direct transfers require two named rclone:// cloud endpoints.");
@@ -82,6 +84,16 @@ public sealed class MigrationRouter(IEnumerable<ITransferEngine> engines)
             throw new ArgumentOutOfRangeException(nameof(request), "Memory budget must cover at least one buffer and be at most 4096 MiB.");
         if (request.BandwidthLimitMiB is < 0 or > 10240 || request.ApiRequestsPerSecond is < 0 or > 100)
             throw new ArgumentOutOfRangeException(nameof(request), "Bandwidth cap must be 0–10240 MiB/s and API cap 0–100 requests/s. Zero disables the cap.");
+        var hasStagingDir = !string.IsNullOrWhiteSpace(request.StagingDirectory);
+        if (hasStagingDir || request.StagingBudgetMiB != 0)
+        {
+            if (request.ZeroLocalFileCopies)
+                throw new NotSupportedException("Temporary disk staging cannot be enabled when Zero Local File Copies is active.");
+            if (!hasStagingDir)
+                throw new ArgumentException("Choose an explicit temporary staging directory when setting a disk-staging budget.", nameof(request));
+            if (request.StagingBudgetMiB is < 1 or > 1048576)
+                throw new ArgumentOutOfRangeException(nameof(request), "Temporary disk-staging budget must be between 1 and 1048576 MiB.");
+        }
         return Math.Min(request.ParallelTransfers, request.MemoryBudgetMiB / request.BufferMiB);
     }
 

@@ -30,7 +30,14 @@ internal sealed class NativeMigrationPlanner
             (!sourceIsDirectory && Equal(canonicalSource, Path.Combine(canonicalDestination, Path.GetFileName(canonicalSource)))))
             throw new IOException("Source and destination must not overlap.");
 
-        request = request with { SourcePath = source, DestinationPath = destination };
+        string? normalizedStaging = null;
+        if (!string.IsNullOrWhiteSpace(request.StagingDirectory))
+        {
+            normalizedStaging = DiskStagingWorkspace.ValidateAndNormalizeRoot(
+                request.StagingDirectory, canonicalSource, canonicalDestination, sourceIsDirectory);
+        }
+
+        request = request with { SourcePath = source, DestinationPath = destination, StagingDirectory = normalizedStaging };
         var filter = new SelectionFilter(request.Filter);
         var selection = NormalizeSelection(request.SelectedRelativePaths, source, sourceIsDirectory);
         request = request with { SelectedRelativePaths = selection };
@@ -154,6 +161,16 @@ internal sealed class NativeMigrationPlanner
             issues.Add(new PlanIssue(destination, "Insufficient destination filesystem capacity for the planned copy."));
         if (!available.HasValue)
             issues.Add(new PlanIssue(destination, "Destination free space is unavailable; capacity will be enforced by the filesystem.", false));
+        if (normalizedStaging is not null)
+        {
+            var stagingBudgetBytes = request.StagingBudgetMiB * 1048576L;
+            foreach (var oversized in files.Where(file => file.Disposition != FileDisposition.Identical && file.Length > stagingBudgetBytes))
+                issues.Add(new PlanIssue(oversized.RelativePath, $"File size exceeds the configured {request.StagingBudgetMiB} MiB temporary disk-staging budget."));
+            var stagingFree = AvailableBytes(normalizedStaging);
+            if (stagingFree.HasValue && Math.Min(transferBytes, stagingBudgetBytes) > stagingFree.Value)
+                issues.Add(new PlanIssue(normalizedStaging, "Insufficient free space on the selected temporary disk-staging volume."));
+            issues.Add(new PlanIssue(normalizedStaging, $"Temporary disk staging enabled (budget {request.StagingBudgetMiB} MiB; staged files are verified and removed automatically).", false));
+        }
         issues.Add(new PlanIssue(destination, "Free space is filesystem-reported. Mounted cloud upload completion and cloud quota are not independently confirmed.", false));
         if (files.Count == 0 && directories.Count == 0)
             issues.Add(new PlanIssue(source, "The selection contains no eligible entries.", false));

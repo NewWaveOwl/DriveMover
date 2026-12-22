@@ -129,17 +129,23 @@ public partial class MigrationDialog : Window
             RemoteLocation.IsRemote(source) || !string.Equals(Path.GetFullPath(source), Path.GetFullPath(_seed.SourcePath), comparison))
             selection = null;
         SelectionText.Text = selection is { Count: > 0 } ? $"Explorer selection: {selection.Count}." : "All eligible files under the chosen source.";
+        var zero = ZeroBox.IsChecked == true;
+        var engine = EngineBox.SelectedItem is EnginePreference chosen ? chosen : EnginePreference.Automatic;
+        var useSeedStaging = !zero && engine is not (EnginePreference.Rclone or EnginePreference.DirectCloud) &&
+            !RemoteLocation.IsRemote(source) && !RemoteLocation.IsRemote(destination) &&
+            !string.IsNullOrWhiteSpace(_seed?.StagingDirectory) && _seed.StagingBudgetMiB > 0;
         return new MigrationRequest(source, destination,
             BufferBox.SelectedItem is int buffer ? buffer : 64,
-            ZeroBox.IsChecked == true,
-            EngineBox.SelectedItem is EnginePreference engine ? engine : EnginePreference.Automatic,
+            zero,
+            engine,
             ActionBox.SelectedIndex == 1 ? MigrationAction.MoveAfterVerification : MigrationAction.Copy,
             ConflictBox.SelectedIndex switch { 1 => ConflictPolicy.KeepBoth, 2 => ConflictPolicy.ReplaceApproved, _ => ConflictPolicy.VerifyOrFail },
             new MigrationFilter(IncludeBox.Text ?? "", ExcludeBox.Text ?? "", ExtensionsBox.Text ?? "",
                 OptionalSize(MinBox.Text), OptionalSize(MaxBox.Text)),
             ParallelBox.SelectedItem is int parallel ? parallel : 1,
             BudgetBox.SelectedItem is int budget ? budget : 256, selection,
-            Limit(BandwidthBox.Text, "Bandwidth cap", 10240), Limit(ApiRateBox.Text, "API request cap", 100));
+            Limit(BandwidthBox.Text, "Bandwidth cap", 10240), Limit(ApiRateBox.Text, "API request cap", 100),
+            useSeedStaging ? _seed!.StagingDirectory : null, useSeedStaging ? _seed!.StagingBudgetMiB : 0);
     }
 
     private async void PlanClick(object? sender, RoutedEventArgs e)

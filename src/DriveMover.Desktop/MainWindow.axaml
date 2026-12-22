@@ -325,8 +325,10 @@
                     </DataTemplate></ItemsControl.ItemTemplate>
                   </ItemsControl>
                 </ScrollViewer>
-                <ComboBox ItemsSource="{Binding QueueFilters}" SelectedItem="{Binding QueueFilter, Mode=TwoWay}"
+                  <ComboBox ItemsSource="{Binding QueueFilters}" SelectedItem="{Binding QueueFilter, Mode=TwoWay}"
                           AutomationProperties.Name="Filter migrations by status" />
+                  <Button Classes="outline" HorizontalAlignment="Left" Content="Statistics &amp; speed history" Click="InsightsClick"
+                          AutomationProperties.Name="Open transfer statistics, notifications and disk-staging controls" />
               </StackPanel>
             </Border>
             <Border Classes="card" Padding="16" MinHeight="242">
@@ -516,6 +518,8 @@
                 <WrapPanel Orientation="Horizontal">
                   <Button Classes="primary" Content="Save preferences" Click="SaveSettingsClick" Margin="0,0,8,8"
                           AutomationProperties.Name="Save transfer preferences" />
+                  <Button Classes="outline" Content="Notifications, statistics &amp; staging" Click="InsightsClick" Margin="0,0,8,8"
+                          AutomationProperties.Name="Configure local notifications, transfer statistics and disk staging" />
                   <Button Classes="outline" Content="Export diagnostics" Click="DiagnosticsClick" Margin="0,0,0,8"
                           AutomationProperties.Name="Export redacted diagnostics" />
                 </WrapPanel>

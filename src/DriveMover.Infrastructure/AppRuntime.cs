@@ -43,6 +43,7 @@ public sealed class AppRuntime
     public OwnedProcesses OwnedProcesses { get; }
     public WorkerClient Worker => new(Root);
     public SettingsStore Settings => new(Root);
+    public LocalNotificationService Notifications => new(Root);
     public AgentStore Agents => _agents ??= new(Root);
 
     public async Task<AgentProfile> GrantAgentScopeAsync(Guid profileId, string path, bool read, bool write,

@@ -310,6 +310,15 @@ public partial class MainWindow : Window
         if (await dialog.ShowDialog<bool>(this)) await _viewModel.StopJobAsync(job);
     }
     private void SaveSettingsClick(object? sender, RoutedEventArgs e) => _viewModel.SaveSettings();
+    private async void InsightsClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel.Preview)
+        {
+            await ShowInformationAsync("Statistics & staging", "Launch DriveMover normally to inspect local transfer statistics, notification settings and disk-staging controls.");
+            return;
+        }
+        await new TransferInsightsDialog(_viewModel.Runtime, _viewModel.ReloadSavedPreferences).ShowDialog(this);
+    }
     private async void AgentSettingsClick(object? sender, RoutedEventArgs e)
     {
         if (_viewModel.Preview)
