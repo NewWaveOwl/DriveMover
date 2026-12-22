@@ -362,10 +362,16 @@ public sealed class McpInteropTests : IDisposable
     private static async Task<McpClient> ConnectAsync(AppRuntime runtime, Guid profile, CancellationToken token)
     {
         var launch = AgentClientLaunch.LocateCli() ?? throw new InvalidOperationException("CLI build unavailable.");
+        var env = StdioClientTransportOptions.GetDefaultEnvironmentVariables();
+        foreach (var variable in new[] { "DOTNET_ROOT", "DOTNET_ROOT_ARM64", "DOTNET_ROOT_X64", "DOTNET_MULTILEVEL_LOOKUP" })
+        {
+            if (Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value)
+                env[variable] = value;
+        }
         var transport = new StdioClientTransport(new StdioClientTransportOptions
         {
             Command = launch.Command, Arguments = launch.ServerArguments(profile, runtime.Root), Name = "DriveMover MCP test",
-            InheritEnvironmentVariables = false, EnvironmentVariables = StdioClientTransportOptions.GetDefaultEnvironmentVariables(),
+            InheritEnvironmentVariables = false, EnvironmentVariables = env,
             ShutdownTimeout = TimeSpan.FromSeconds(3)
         });
         return await McpClient.CreateAsync(transport, cancellationToken: token);

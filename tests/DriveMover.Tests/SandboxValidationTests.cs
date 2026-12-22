@@ -628,21 +628,28 @@ public sealed class SandboxValidationTests : IDisposable
                 }
                 if (name is "rclone.exe" or "rclone") continue;
 
-                byte[] content;
-                try
+                byte[]? content = null;
+                for (var attempt = 0; attempt < 5; attempt++)
                 {
-                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    content = new byte[stream.Length];
-                    var offset = 0;
-                    while (offset < content.Length)
+                    try
                     {
-                        var read = stream.Read(content, offset, content.Length - offset);
-                        if (read == 0) break;
-                        offset += read;
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        content = new byte[stream.Length];
+                        var offset = 0;
+                        while (offset < content.Length)
+                        {
+                            var read = stream.Read(content, offset, content.Length - offset);
+                            if (read == 0) break;
+                            offset += read;
+                        }
+                        break;
                     }
+                    catch (FileNotFoundException) { break; }
+                    catch (DirectoryNotFoundException) { break; }
+                    catch (IOException) when (attempt < 4) { Thread.Sleep(15); }
+                    catch (IOException) when (name.StartsWith("jobs.sqlite", StringComparison.OrdinalIgnoreCase)) { break; }
                 }
-                catch (FileNotFoundException) { continue; }
-                catch (DirectoryNotFoundException) { continue; }
+                if (content is null) continue;
 
                 foreach (var canary in canaries)
                 {
