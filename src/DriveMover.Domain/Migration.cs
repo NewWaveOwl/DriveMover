@@ -99,7 +99,7 @@ public sealed record MigrationProgress(
     int RetryCount = 0,
     long ThrottleWaits = 0,
     MigrationInspectionProgress? Inspection = null,
-    int PublishedFiles = 0, double ApiWaitSeconds = 0)
+    int PublishedFiles = 0, double ApiWaitSeconds = 0, bool SourceStorageRestricted = false)
 {
     public double Percent => TotalBytes == 0
         ? (Phase == MigrationPhase.Completed ? 100 : 0)

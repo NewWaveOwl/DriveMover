@@ -10,7 +10,7 @@ using DriveMover.Domain;
 
 namespace DriveMover.Engines.Rclone;
 
-public enum RcloneFailure { None, Missing, Authentication, RateLimited, Quota, Transient, Permanent, Conflict }
+public enum RcloneFailure { None, Missing, Authentication, RateLimited, Quota, Transient, Permanent, Conflict, Overdraft }
 
 public sealed record RcloneResponse(int ExitCode, string Output, RcloneFailure Failure, TimeSpan? RetryAfter = null)
 {
@@ -27,6 +27,7 @@ public sealed class RcloneException(RcloneFailure failure, TimeSpan? retryAfter 
     RcloneFailure.Missing => "Remote folder was not found.",
     RcloneFailure.Authentication => "Cloud authorization failed or expired. Reconnect the cloud account.",
     RcloneFailure.RateLimited => "Provider rate limit reached.",
+    RcloneFailure.Overdraft => "Yandex reports a storage restriction. Check available account space.",
     RcloneFailure.Quota => "Cloud storage or daily transfer quota reached. Retry after quota is available.",
     RcloneFailure.Transient => "Temporary cloud or network failure.",
     RcloneFailure.Conflict => "The destination changed during publication. Existing cloud content was preserved.",
@@ -145,7 +146,7 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
             await consume(process.StandardOutput.BaseStream, token);
             await process.WaitForExitAsync(token);
             var errors = await stderr;
-            if (process.ExitCode != 0) throw new RcloneException(Classify(process.ExitCode, errors), RetryAfter(errors));
+            if (process.ExitCode != 0) throw ReadFailure(process.ExitCode, errors);
         }
         catch (EndOfStreamException)
         {
@@ -156,7 +157,7 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
             catch (TimeoutException) { /* No child status is available yet; preserve the short read. */ }
             if (!process.HasExited) throw;
             var errors = await stderr;
-            if (process.ExitCode != 0) throw new RcloneException(Classify(process.ExitCode, errors), RetryAfter(errors));
+            if (process.ExitCode != 0) throw ReadFailure(process.ExitCode, errors);
             throw;
         }
         finally
@@ -314,9 +315,18 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
         }
     }
 
+    private static RcloneException ReadFailure(int code, string errors)
+    {
+        var failure = Classify(code, errors);
+        var after = RetryAfter(errors);
+        if (failure == RcloneFailure.RateLimited) DriveMover.Application.TransferLimits.RateLimited(after);
+        return new RcloneException(failure, after);
+    }
+
     private static RcloneFailure Classify(int code, string errors)
     {
         if (code == 0) return RcloneFailure.None;
+        if (errors.Contains("DiskAPIDisabledForOverdraftUserError", StringComparison.Ordinal)) return RcloneFailure.Overdraft;
         if (code == 3 || code == 4) return RcloneFailure.Missing;
         if (Regex.IsMatch(errors, "dailyLimitExceeded|storageQuotaExceeded|quota exceeded|uploadLimitExceeded|downloadQuotaExceeded|insufficientstorage|upload limit|download limit", RegexOptions.IgnoreCase))
             return RcloneFailure.Quota;

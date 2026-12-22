@@ -499,8 +499,10 @@ public sealed class CloudPublicationTests : IDisposable
             Planned("google") with { SourcePath = "rclone://yandex/file.txt" }, 1, _ => { }, () => { }, default));
     }
 
-    [Fact]
-    public async Task YandexLinkForbiddenUsesBoundPipeOncePerFileWithoutRetryingTheLink()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task YandexLinkForbiddenUsesBoundPipeOncePerFileWithoutRetryingTheLink(bool overdraft)
     {
         var reader = new SyntheticReader();
         var uploads = 0;
@@ -509,7 +511,10 @@ public sealed class CloudPublicationTests : IDisposable
             var path = request.RequestUri!.AbsolutePath;
             if (path == "/drive/v3/files") return Folder();
             if (path.EndsWith("/generateIds")) return Json("""{"ids":["one","two"]}""");
-            if (path.EndsWith("/download")) return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            if (path.EndsWith("/download")) return new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent(overdraft ? """{"error":"DiskAPIDisabledForOverdraftUserError"}""" : "{}")
+            };
             Assert.Equal("/upload/drive/v3/files", path);
             var parts = Assert.IsType<MultipartContent>(request.Content).ToArray();
             Assert.Equal(Payload, await parts[1].ReadAsByteArrayAsync(ct));
@@ -517,15 +522,71 @@ public sealed class CloudPublicationTests : IDisposable
             return Json("{}");
         });
         var copy = Publisher(handler, reader).ForCopy(new("yandex", "yandex", ""));
+        using var limits = DriveMover.Application.TransferLimits.Begin(new("a", "b"));
         for (var n = 0; n < 2; n++)
             await copy.PublishAsync(new("google", "drive", "drive"), Planned("google") with
             {
                 SourcePath = $"rclone://yandex/test{n}",
                 DestinationPath = $"rclone://google/target/test{n}"
             }, 1, _ => { }, () => Assert.Fail("Unexpected retry"), default);
+        Assert.Equal(overdraft, DriveMover.Application.TransferLimits.SourceStorageRestricted);
         Assert.Single(handler.Requests, path => path.EndsWith("/download"));
         Assert.Equal(2, reader.ReadCount);
         Assert.Equal(2, uploads);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreparedFileIsCheckedBeforePublicationAndConsumedOnlyOnce(bool matches)
+    {
+        var reader = new SyntheticReader();
+        var uploads = 0;
+        var handler = new Handler(async (request, ct) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/drive/v3/files") return Folder();
+            if (path.EndsWith("/generateIds")) return Json("""{"ids":["one"]}""");
+            if (path.EndsWith("/download")) return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            Assert.Equal("/upload/drive/v3/files", path);
+            var parts = Assert.IsType<MultipartContent>(request.Content).ToArray();
+            Assert.Equal(Payload, await parts[1].ReadAsByteArrayAsync(ct));
+            uploads++;
+            return Json("{}");
+        });
+        var source = new CloudConnection("yandex", "yandex", "");
+        var copy = (CloudPublisher)Publisher(handler, reader).ForCopy(source);
+        var binding = await copy.GetAccountBindingAsync(source, default);
+        var file = Planned("google") with { SourcePath = "rclone://yandex/test",
+            SourceHashes = new Dictionary<string, string> { ["md5"] = matches ? Hash : "changed" } };
+        if (!matches)
+        {
+            await Assert.ThrowsAsync<IOException>(() => copy.PrefetchAsync(file, binding, default));
+            Assert.Equal(0, uploads);
+            return;
+        }
+        var bytes = await copy.PrefetchAsync(file, binding, default);
+        Assert.Equal(Payload, bytes);
+        await copy.PublishPreparedAsync(new("google", "drive", "drive"), file, 1, _ => { }, () => { },
+            default, null, binding, true, bytes);
+        Assert.Equal(1, uploads);
+        Assert.Equal(1, reader.ReadCount);
+    }
+
+    [Fact]
+    public async Task OverCapacitySourceSkipsDownloadLinkBeforeAnyForbiddenResponse()
+    {
+        var reader = new SyntheticReader();
+        var handler = new Handler((request, ct) => throw new InvalidOperationException("Unexpected REST download."), overCapacity: true);
+        var source = new CloudConnection("yandex", "yandex", "");
+        var copy = (CloudPublisher)Publisher(handler, reader).ForCopy(source);
+        using var limits = DriveMover.Application.TransferLimits.Begin(new("a", "b"));
+        var binding = await copy.GetAccountBindingAsync(source, default);
+        var file = Planned("google") with { SourcePath = "rclone://yandex/test" };
+        Assert.Equal(Payload, await copy.PrefetchAsync(file, binding, default));
+        Assert.True(DriveMover.Application.TransferLimits.SourceStorageRestricted);
+        Assert.Equal(1, reader.ReadCount);
+        Assert.DoesNotContain(handler.Requests, request => request.EndsWith("/download"));
     }
 
     private sealed class GatedSourceStream(byte[] bytes, int chunkSize) : MemoryStream(bytes, writable: false)
@@ -648,7 +709,7 @@ public sealed class CloudPublicationTests : IDisposable
     }
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
-        Func<string, string?>? accountIdentity = null, Func<string, string?>? appRootIdentity = null) : HttpMessageHandler
+        Func<string, string?>? accountIdentity = null, Func<string, string?>? appRootIdentity = null, bool overCapacity = false) : HttpMessageHandler
     {
         public List<string> Requests { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -660,7 +721,7 @@ public sealed class CloudPublicationTests : IDisposable
                 var identity = accountIdentity is null ? access : accountIdentity(access);
                 return Task.FromResult(request.RequestUri.AbsolutePath == "/drive/v3/about"
                     ? Json(JsonSerializer.Serialize(new { user = new { permissionId = identity } }))
-                    : Json(JsonSerializer.Serialize(new { user = new { uid = identity } })));
+                    : Json(JsonSerializer.Serialize(new { user = new { uid = identity }, total_space = 100, used_space = overCapacity ? 101 : 20 })));
             }
             if (request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/v1/disk/resources" &&
                 ParseQuery(request.RequestUri).GetValueOrDefault("path") == "app:/")

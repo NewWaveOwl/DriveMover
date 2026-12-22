@@ -58,9 +58,26 @@ Desktop accepts the same rclone://connection/folder locations in the source and 
 
 The initial direct adapter supports Google Drive to Yandex Disk and Yandex Disk to Google Drive. Two explicit named remote endpoints are required. Native/mounted paths, mixed routes, same-provider remote pairs, remote move intent, replacement and automatic renaming are rejected by the direct adapter. They require additional route and provider semantics. The native engine continues supporting its existing filesystem options.
 
-For nonempty files up to 8 MiB, the worker streams Yandex signed downloads or Google media downloads directly into the bounded upload path. Google reads require an object ID from the fresh, account-bound listing. If Yandex denies the download-link request with HTTP 403 after identity validation, the worker uses the pinned Rclone pipe with the same verified token and namespace for the rest of the attempt. Quota and rate-limit responses retain their normal handling. Other reads use the pinned Rclone streaming pipe. Signed URLs receive no account token. Google creates files up to 4 MiB in a single multipart request when the file fits in one configured chunk. Larger files use resumable uploads.
+For nonempty files up to 8 MiB, the worker streams Yandex signed downloads or Google media downloads directly into the bounded upload path. Google reads require an object ID from the fresh, account-bound listing. If Yandex reports storage use above capacity during identity validation, DriveMover skips the download-link request and indicates the storage restriction. If Yandex instead denies a link with a permission or overdraft response, the worker uses the pinned Rclone pipe with the same verified token and namespace for the rest of the attempt. Quota and rate-limit responses retain their normal handling. Other reads use the pinned Rclone streaming pipe. Signed URLs receive no account token. Google creates files up to 4 MiB in a single multipart request when the file fits in one configured chunk. Larger files use resumable uploads.
 
 Each copy attempt has its own caches. A verified account snapshot is reusable for up to 30 seconds while the configuration digest, reviewed binding and token lifetime allow it. Retries recheck identity. Google parent IDs are reused for up to 15 seconds following a lookup or folder preparation. External moves during this interval can be detected only on revalidation or final verification. A changed parent on retry stops publication. The worker reserves Google IDs in batches of 32 and keeps each assigned ID across retries.
+
+### Live tuning
+
+In Pro mode, open **Active transfers → Details** for a running direct cloud copy. Set parallel operations and API requests per second, choose automatic or fixed concurrency, and select **Apply live**. The CLI exposes the same controls.
+
+    DriveMover.Cli tune <job-id>
+    DriveMover.Cli tune <job-id> 8 8 auto
+
+The first command reports the current settings and limits. The second requests up to eight concurrent operations and eight API requests per second. The API setting accepts 0–100. Zero disables the configured rate cap. Automatic mode halves concurrency on rate limiting and restores one slot per eight successful files up to the chosen limit. Fixed mode keeps the chosen concurrency while respecting API pacing.
+
+Settings apply to the current attempt without repeating the scan. In-flight operations finish normally. Existing Rclone children retain their launch settings. The API cap applies to the shared HTTP publisher and separately to each newly launched Rclone process. Buffer size, memory budget, account bindings and reviewed file selection never change. Resuming begins a new attempt with the saved settings. Older workers require an upgrade before live controls are available.
+
+The worker groups nearby files in windows of 128. For batches of small files, independent download and upload workers share the current concurrency limit and exchange payloads through a bounded RAM queue. Eligible files fit in one quarter of a chunk, up to 1 MiB. Before upload the worker checks the exact length and any available MD5 or SHA-256 digest. At most four such payloads per lane cover downloads, the queue, consumers and upload copies. Larger streams run separately under their own memory ceiling. For example, a 512 MiB budget with double-buffered 64 MiB chunks permits four large streams and a separate small-file ceiling of 16. No SSD cache is used.
+
+For a synthetic local benchmark, run `python scripts/benchmark-readers.py PATH_TO_RCLONE`. It checks 64 synthetic 680-byte files with four workers, reports the median of three runs and compares individual cat processes with a temporary authenticated loopback reader. This isolates local overhead. It does not measure provider throughput or enable a persistent server for migrations.
+
+### Telemetry
 
 The API setting remains a ceiling. A rate-limit response slows all HTTP publication workers in the job. Successful requests gradually restore the configured pace. API wait time sums worker delays and can exceed elapsed time. The speed and published files per second use up to one minute of samples. The ETA starts after 30 seconds and uses up to five minutes of useful copy progress, excluding retransmitted bytes. Published files still require checksum verification.
 

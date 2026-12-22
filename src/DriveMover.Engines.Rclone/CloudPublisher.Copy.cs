@@ -89,6 +89,55 @@ public sealed partial class CloudPublisher
         finally { _copy.Ids.Release(); }
     }
 
+    private ReadSource Reader(CloudConnection source, CloudAccess access, PlannedFile file)
+    {
+        if (_copy is not null && file.Length is > 0 and <= 8 * 1024 * 1024 &&
+            CanPublishPath(RemoteLocation.Parse(file.SourcePath).Folder) &&
+            (source.Provider == "yandex" && !_copy.UseYandexPipe ||
+             source.Provider == "drive" && file.SourceObjectId is not null))
+            return (location, consume, ct) => ReadSmallAsync(location, source, access, file, consume, ct);
+        return runner.WithSnapshot(access.ReadSnapshot(source)).ReadFileAsync;
+    }
+
+    internal async Task<byte[]?> PrefetchAsync(PlannedFile file, string binding, CancellationToken token)
+    {
+        if (_copy is null) return null;
+        var source = _copy.Source;
+        var location = RemoteLocation.Parse(file.SourcePath);
+        if (location.Name != source.Name) throw new IOException("Unexpected source connection.");
+        try
+        {
+            var (access, _) = await PublicationAccessAsync(source, binding, false, false, token);
+            var bytes = new byte[checked((int)file.Length)];
+            await Reader(source, access, file)(location, async (stream, ct) =>
+            {
+                await stream.ReadExactlyAsync(bytes, ct);
+                await RequireEofAsync(stream, ct);
+            }, token);
+            if (file.SourceHashes is { } hashes)
+            {
+                foreach (var (key, expected) in hashes)
+                {
+                    if (string.IsNullOrWhiteSpace(expected)) continue;
+                    var digest = key.ToLowerInvariant() switch
+                    {
+                        "sha256" => System.Security.Cryptography.SHA256.HashData(bytes),
+                        "md5" => System.Security.Cryptography.MD5.HashData(bytes),
+                        _ => null
+                    };
+                    if (digest is not null && !Convert.ToHexString(digest).Equals(expected, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Source checksum changed before publication.");
+                }
+            }
+            return bytes;
+        }
+        catch (RcloneException ex) when (ex.Failure is RcloneFailure.Authentication or RcloneFailure.Transient or RcloneFailure.RateLimited)
+        {
+            // Return to the normal publication retry path, which refreshes and checks both bindings.
+            return null;
+        }
+    }
+
     private async Task ReadSmallAsync(RemoteLocation location, CloudConnection source, CloudAccess access,
         PlannedFile file, Func<Stream, CancellationToken, Task> consume, CancellationToken token)
     {
@@ -101,10 +150,11 @@ public sealed partial class CloudPublisher
                 $"{YandexApi}/resources/download?path={Uri.EscapeDataString(path)}", access, null, token);
             try { await RequireAsync(metadata, token); }
             catch (RcloneException ex) when (metadata.StatusCode == System.Net.HttpStatusCode.Forbidden &&
-                ex.Failure == RcloneFailure.Authentication && _copy is not null)
+                (ex.Failure is RcloneFailure.Authentication or RcloneFailure.Overdraft) && _copy is not null)
             {
                 // Some Yandex accounts allow the bound Rclone reader but reject the REST link.
                 // No content has been consumed or published. Keep the same token and namespace.
+                if (ex.Failure == RcloneFailure.Overdraft) DriveMover.Application.TransferLimits.SourceStorageRestricted = true;
                 _copy.UseYandexPipe = true;
                 metadata.Dispose();
                 await runner.WithSnapshot(access.ReadSnapshot(source)).ReadFileAsync(location, consume, token);
