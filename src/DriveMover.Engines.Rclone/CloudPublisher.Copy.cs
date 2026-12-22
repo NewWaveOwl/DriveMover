@@ -17,6 +17,7 @@ public sealed partial class CloudPublisher
         public readonly SemaphoreSlim[] Parents = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1)).ToArray();
         public readonly SemaphoreSlim Ids = new(1);
         public readonly Dictionary<CloudConnection, Verified> Accounts = [];
+        public readonly HashSet<CloudConnection> NeedsRefresh = [];
         public readonly System.Collections.Concurrent.ConcurrentDictionary<(string Binding, string Folder), (string Id, long At)> Folders = [];
         public readonly Dictionary<string, Queue<string>> Reserved = [];
     }
@@ -32,18 +33,19 @@ public sealed partial class CloudPublisher
         await _copy.Credentials.WaitAsync(token);
         try
         {
+            var mustRefresh = refresh || _copy.NeedsRefresh.Remove(connection);
             var fingerprint = connections.ConfigFingerprint();
-            if (!retry && !refresh && _copy.Accounts.TryGetValue(connection, out var cached) &&
+            if (!retry && !mustRefresh && _copy.Accounts.TryGetValue(connection, out var cached) &&
                 cached.Fingerprint == fingerprint && cached.Binding == expected &&
                 cached.Access.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(1) &&
                 Stopwatch.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(30))
                 return (cached.Access, cached.Binding);
 
             _copy.Accounts.Remove(connection);
-            var verified = await GetVerifiedAccessAsync(connection, expected, refresh, token);
-            if (connections.ConfigFingerprint() == fingerprint)
-                _copy.Accounts[connection] = new(verified.Access, verified.Binding, fingerprint, Stopwatch.GetTimestamp());
-            return verified;
+            var verified = await GetVerifiedAccessWithFingerprintAsync(connection, expected, mustRefresh, token);
+            if (verified.Fingerprint is not null && connections.ConfigFingerprint() == verified.Fingerprint)
+                _copy.Accounts[connection] = new(verified.Access, verified.Binding, verified.Fingerprint, Stopwatch.GetTimestamp());
+            return (verified.Access, verified.Binding);
         }
         finally { _copy.Credentials.Release(); }
     }
@@ -133,6 +135,16 @@ public sealed partial class CloudPublisher
         }
         catch (RcloneException ex) when (ex.Failure is RcloneFailure.Authentication or RcloneFailure.Transient or RcloneFailure.RateLimited)
         {
+            if (ex.Failure == RcloneFailure.Authentication)
+            {
+                await _copy.Credentials.WaitAsync(token);
+                try
+                {
+                    _copy.Accounts.Remove(source);
+                    _copy.NeedsRefresh.Add(source);
+                }
+                finally { _copy.Credentials.Release(); }
+            }
             // Return to the normal publication retry path, which refreshes and checks both bindings.
             return null;
         }
