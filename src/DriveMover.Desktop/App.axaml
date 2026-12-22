@@ -9,18 +9,32 @@
     <SolidColorBrush x:Key="SidebarBrush" Color="#E2E8BD" />
     <SolidColorBrush x:Key="SubtleBrush" Color="#F0F0E9" />
     <SolidColorBrush x:Key="InkBrush" Color="#14151B" />
+    <SolidColorBrush x:Key="FocusBrush" Color="#0B0C10" />
     <SolidColorBrush x:Key="MutedBrush" Color="#575A52" />
     <SolidColorBrush x:Key="StrokeBrush" Color="#D7D9CD" />
-    <SolidColorBrush x:Key="ControlBorderBrush" Color="#818578" />
+    <SolidColorBrush x:Key="ControlBorderBrush" Color="#75796D" />
     <SolidColorBrush x:Key="PurpleBrush" Color="#8304FD" />
+    <SolidColorBrush x:Key="PurpleHoverBrush" Color="#6900C9" />
     <SolidColorBrush x:Key="BlueBrush" Color="#1B8FEF" />
     <SolidColorBrush x:Key="LimeBrush" Color="#C3F531" />
+    <SolidColorBrush x:Key="LimeHoverBrush" Color="#AFDC24" />
     <SolidColorBrush x:Key="OrangeBrush" Color="#F54007" />
     <SolidColorBrush x:Key="BlueTintBrush" Color="#DCEEFF" />
     <SolidColorBrush x:Key="BlueTextBrush" Color="#125C9B" />
     <SolidColorBrush x:Key="GreenTextBrush" Color="#38551C" />
     <SolidColorBrush x:Key="WarningTextBrush" Color="#B42318" />
     <SolidColorBrush x:Key="WarningSurfaceBrush" Color="#FFE3D9" />
+    <SolidColorBrush x:Key="DisabledSurfaceBrush" Color="#E6E7DF" />
+    <SolidColorBrush x:Key="DisabledTextBrush" Color="#4F524A" />
+    <SolidColorBrush x:Key="DisabledBorderBrush" Color="#8F9387" />
+    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#E5E7DC" />
+    <SolidColorBrush x:Key="NavHoverBrush" Color="#D4DDA3" />
+    <SolidColorBrush x:Key="SystemControlFocusVisualPrimaryBrush" Color="#8304FD" />
+    <SolidColorBrush x:Key="SystemControlFocusVisualSecondaryBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#575A52" />
+    <SolidColorBrush x:Key="ComboBoxPlaceHolderForeground" Color="#575A52" />
+    <SolidColorBrush x:Key="CheckBoxCheckBackgroundStrokeUnchecked" Color="#75796D" />
+    <SolidColorBrush x:Key="RadioButtonOuterEllipseStroke" Color="#75796D" />
   </Application.Resources>
   <Application.Styles>
     <FluentTheme />
@@ -28,6 +42,9 @@
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
       <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
       <Setter Property="Background" Value="{StaticResource CanvasBrush}" />
+    </Style>
+    <Style Selector="ScrollViewer">
+      <Setter Property="IsTabStop" Value="False" />
     </Style>
     <Style Selector="TextBlock">
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
@@ -53,6 +70,11 @@
       <Setter Property="MinHeight" Value="42" />
       <Setter Property="CornerRadius" Value="8" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="IsTabStop" Value="True" />
+      <Setter Property="ToolTip.ShowOnDisabled" Value="True" />
+    </Style>
+    <Style Selector="Button:disabled">
+      <Setter Property="Cursor" Value="Arrow" />
     </Style>
     <Style Selector="Button.primary">
       <Setter Property="Background" Value="{StaticResource PurpleBrush}" />
@@ -60,8 +82,18 @@
       <Setter Property="BorderThickness" Value="0" />
     </Style>
     <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#6900C9" />
+      <Setter Property="Background" Value="{StaticResource PurpleHoverBrush}" />
       <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style Selector="Button.primary:pressed /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource PurpleHoverBrush}" />
+      <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style Selector="Button.primary:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource DisabledSurfaceBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource DisabledTextBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource DisabledBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
     </Style>
     <Style Selector="Button.lime">
       <Setter Property="Background" Value="{StaticResource LimeBrush}" />
@@ -69,8 +101,18 @@
       <Setter Property="BorderThickness" Value="0" />
     </Style>
     <Style Selector="Button.lime:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#AFDC24" />
+      <Setter Property="Background" Value="{StaticResource LimeHoverBrush}" />
       <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.lime:pressed /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource LimeHoverBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.lime:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource DisabledSurfaceBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource DisabledTextBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource DisabledBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
     </Style>
     <Style Selector="Button.outline">
       <Setter Property="Background" Value="Transparent" />
@@ -78,9 +120,25 @@
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
     </Style>
+    <Style Selector="Button.outline:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="{StaticResource DisabledBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Foreground" Value="{StaticResource DisabledTextBrush}" />
+    </Style>
     <Style Selector="Button.outline.mode-selected">
       <Setter Property="Background" Value="{StaticResource PurpleBrush}" />
       <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style Selector="Button.outline.mode-selected:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource PurpleHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleHoverBrush}" />
+      <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style Selector="Button.outline.mode-selected:pressed /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource PurpleHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleHoverBrush}" />
       <Setter Property="Foreground" Value="White" />
     </Style>
     <Style Selector="Button.nav">
@@ -90,18 +148,22 @@
       <Setter Property="CornerRadius" Value="6" />
       <Setter Property="HorizontalAlignment" Value="Stretch" />
       <Setter Property="HorizontalContentAlignment" Value="Left" />
-      <Setter Property="Height" Value="42" />
+      <Setter Property="MinHeight" Value="42" />
     </Style>
     <Style Selector="Button.nav.active">
       <Setter Property="Background" Value="{StaticResource PurpleBrush}" />
       <Setter Property="Foreground" Value="White" />
     </Style>
     <Style Selector="Button.nav:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#D4DDA3" />
+      <Setter Property="Background" Value="{StaticResource NavHoverBrush}" />
       <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
     </Style>
     <Style Selector="Button.nav.active:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#6900C9" />
+      <Setter Property="Background" Value="{StaticResource PurpleHoverBrush}" />
+      <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style Selector="Button.nav.active:pressed /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource PurpleHoverBrush}" />
       <Setter Property="Foreground" Value="White" />
     </Style>
     <Style Selector="Button.link">
@@ -112,8 +174,13 @@
       <Setter Property="MinHeight" Value="0" />
       <Setter Property="Padding" Value="4" />
     </Style>
+    <Style Selector="Button.link:disabled /template/ ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource DisabledTextBrush}" />
+    </Style>
     <Style Selector="Button.chrome">
       <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
       <Setter Property="BorderThickness" Value="0" />
       <Setter Property="CornerRadius" Value="0" />
       <Setter Property="Width" Value="42" />
@@ -121,6 +188,19 @@
       <Setter Property="Height" Value="44" />
       <Setter Property="Padding" Value="0" />
       <Setter Property="FontSize" Value="17" />
+    </Style>
+    <Style Selector="ToggleButton">
+      <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
+      <Setter Property="FontSize" Value="14" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="12,8" />
+      <Setter Property="MinHeight" Value="42" />
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="IsTabStop" Value="True" />
+      <Setter Property="ToolTip.ShowOnDisabled" Value="True" />
     </Style>
     <Style Selector="Border.card">
       <Setter Property="Background" Value="{StaticResource PanelBrush}" />
@@ -147,23 +227,65 @@
     <Style Selector="TextBox">
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
       <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
       <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
+      <Setter Property="IsTabStop" Value="True" />
+      <Setter Property="ToolTip.ShowOnDisabled" Value="True" />
     </Style>
     <Style Selector="ComboBox">
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
       <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
       <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
+      <Setter Property="IsTabStop" Value="True" />
+      <Setter Property="ToolTip.ShowOnDisabled" Value="True" />
     </Style>
     <Style Selector="CheckBox">
       <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
       <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+      <Setter Property="IsTabStop" Value="True" />
+      <Setter Property="ToolTip.ShowOnDisabled" Value="True" />
+    </Style>
+    <Style Selector="RadioButton">
+      <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+      <Setter Property="IsTabStop" Value="True" />
+      <Setter Property="ToolTip.ShowOnDisabled" Value="True" />
+    </Style>
+    <Style Selector="ListBox">
+      <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
+      <Setter Property="Background" Value="{StaticResource PanelBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+    </Style>
+    <Style Selector="ListBoxItem">
+      <Setter Property="FontFamily" Value="{StaticResource DriveMoverFont}" />
+      <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="IsTabStop" Value="True" />
     </Style>
     <Style Selector="Button:focus-visible /template/ ContentPresenter">
       <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
       <Setter Property="BorderThickness" Value="2" />
     </Style>
     <Style Selector="Button.primary:focus-visible /template/ ContentPresenter">
-      <Setter Property="BorderBrush" Value="{StaticResource InkBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource FocusBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="Button.nav.active:focus-visible /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource FocusBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="Button.outline.mode-selected:focus-visible /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource FocusBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="ToggleButton:focus-visible /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
     </Style>
     <Style Selector="TextBox:focus-visible">
       <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
@@ -173,10 +295,24 @@
       <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
       <Setter Property="BorderThickness" Value="2" />
     </Style>
+    <Style Selector="CheckBox:focus-visible">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="RadioButton:focus-visible">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="ListBoxItem:focus-visible">
+      <Setter Property="BorderBrush" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
     <Style Selector="ProgressBar.migration">
       <Setter Property="Height" Value="10" />
-      <Setter Property="Background" Value="#E5E7DC" />
+      <Setter Property="Background" Value="{StaticResource ProgressTrackBrush}" />
       <Setter Property="Foreground" Value="{StaticResource PurpleBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource ControlBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="5" />
     </Style>
   </Application.Styles>

@@ -1,54 +1,72 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="DriveMover.Desktop.EasyMigrationDialog"
-        Title="New migration · Easy" Width="760" Height="680" MinWidth="600" MinHeight="520"
+        Title="New migration · Easy" Width="760" Height="680" MinWidth="520" MinHeight="460"
         WindowStartupLocation="CenterOwner">
-  <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="28" RowSpacing="18">
+  <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="24" RowSpacing="16">
     <StackPanel Spacing="8">
       <TextBlock x:Name="StepCaption" Foreground="{StaticResource PurpleBrush}" FontSize="13"/>
-      <TextBlock x:Name="StepTitle" FontSize="29" TextWrapping="Wrap" />
-      <ProgressBar x:Name="StepProgress" Classes="migration" Minimum="0" Maximum="4" />
+      <TextBlock x:Name="StepTitle" FontSize="28" TextWrapping="Wrap" />
+      <ProgressBar x:Name="StepProgress" Classes="migration" Minimum="0" Maximum="4"
+                   AutomationProperties.Name="Easy migration wizard step progress" />
     </StackPanel>
-    <Border Grid.Row="1" Classes="card" Padding="22">
+    <Border Grid.Row="1" Classes="card" Padding="20">
       <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="18">
           <StackPanel x:Name="SourceStep" Spacing="12">
             <TextBlock Text="Where are the files you want to copy?" FontSize="17" TextWrapping="Wrap"/>
-            <ComboBox x:Name="SourceEndpoint" PlaceholderText="Choose a detected drive or cloud account" HorizontalAlignment="Stretch">
+            <ComboBox x:Name="SourceEndpoint" PlaceholderText="Choose a detected drive or cloud account" HorizontalAlignment="Stretch"
+                      AutomationProperties.Name="Detected source drive or cloud account">
               <ComboBox.ItemTemplate><DataTemplate><StackPanel Spacing="4"><TextBlock Text="{Binding Name}"/><TextBlock Classes="caption" Text="{Binding Path}"/></StackPanel></DataTemplate></ComboBox.ItemTemplate>
             </ComboBox>
             <TextBlock Classes="caption" Text="Choose a local folder, or append a folder name to the selected cloud connection." TextWrapping="Wrap"/>
-            <TextBox x:Name="SourcePath" PlaceholderText="Source folder or rclone://connection/folder" AutomationProperties.Name="Source folder"/>
+            <TextBox x:Name="SourcePath" PlaceholderText="Source folder or rclone://connection/folder"
+                     AutomationProperties.Name="Source folder"
+                     AutomationProperties.HelpText="Enter a local source folder path or rclone://connection/folder"/>
             <WrapPanel Orientation="Horizontal">
-              <Button Classes="outline" Content="Browse folder" Click="BrowseSourceClick" Margin="0,0,8,8"/>
-              <Button Classes="outline" Content="Connect cloud account" Click="ConnectClick" Margin="0,0,8,8"/>
+              <Button Classes="outline" Content="Browse folder" Click="BrowseSourceClick" Margin="0,0,8,8"
+                      AutomationProperties.Name="Browse source folder"/>
+              <Button Classes="outline" Content="Connect cloud account" Click="ConnectClick" Margin="0,0,8,8"
+                      AutomationProperties.Name="Connect source cloud account"/>
             </WrapPanel>
           </StackPanel>
           <StackPanel x:Name="DestinationStep" Spacing="12" IsVisible="False">
             <TextBlock Text="Where should the copied files go?" FontSize="17" TextWrapping="Wrap"/>
-            <ComboBox x:Name="DestinationEndpoint" PlaceholderText="Choose a detected drive or cloud account" HorizontalAlignment="Stretch">
+            <ComboBox x:Name="DestinationEndpoint" PlaceholderText="Choose a detected drive or cloud account" HorizontalAlignment="Stretch"
+                      AutomationProperties.Name="Detected destination drive or cloud account">
               <ComboBox.ItemTemplate><DataTemplate><StackPanel Spacing="4"><TextBlock Text="{Binding Name}"/><TextBlock Classes="caption" Text="{Binding Path}"/></StackPanel></DataTemplate></ComboBox.ItemTemplate>
             </ComboBox>
             <TextBlock Classes="caption" Text="A cloud destination folder can be new. Select the exact folder that should receive the files." TextWrapping="Wrap"/>
-            <TextBox x:Name="DestinationPath" PlaceholderText="Destination folder or rclone://connection/folder" AutomationProperties.Name="Destination folder"/>
+            <TextBox x:Name="DestinationPath" PlaceholderText="Destination folder or rclone://connection/folder"
+                     AutomationProperties.Name="Destination folder"
+                     AutomationProperties.HelpText="Enter a local destination folder path or rclone://connection/folder"/>
             <WrapPanel Orientation="Horizontal">
-              <Button Classes="outline" Content="Browse folder" Click="BrowseDestinationClick" Margin="0,0,8,8"/>
-              <Button Classes="outline" Content="Connect cloud account" Click="ConnectClick" Margin="0,0,8,8"/>
+              <Button Classes="outline" Content="Browse folder" Click="BrowseDestinationClick" Margin="0,0,8,8"
+                      AutomationProperties.Name="Browse destination folder"/>
+              <Button Classes="outline" Content="Connect cloud account" Click="ConnectClick" Margin="0,0,8,8"
+                      AutomationProperties.Name="Connect destination cloud account"/>
             </WrapPanel>
           </StackPanel>
           <StackPanel x:Name="SelectionStep" Spacing="14" IsVisible="False">
-            <TextBlock Text="Which files should we copy?" FontSize="17" />
-            <RadioButton x:Name="AllFiles" GroupName="selection" Content="Everything in the selected source" IsChecked="True"/>
-            <RadioButton x:Name="SelectedFolders" GroupName="selection" Content="Only selected folders or files"/>
+            <TextBlock Text="Which files should we copy?" FontSize="17" TextWrapping="Wrap" />
+            <RadioButton x:Name="AllFiles" GroupName="selection" Content="Everything in the selected source" IsChecked="True"
+                         AutomationProperties.Name="Copy everything in the selected source"/>
+            <RadioButton x:Name="SelectedFolders" GroupName="selection" Content="Only selected folders or files"
+                         AutomationProperties.Name="Copy only selected folders or files"/>
             <StackPanel x:Name="SelectionFields" Spacing="8" IsVisible="False">
               <TextBox x:Name="SelectedPaths" AcceptsReturn="True" MinHeight="100" TextWrapping="Wrap"
-                       PlaceholderText="One source-relative folder or filename per line" AutomationProperties.Name="Selected relative paths"/>
-              <Button x:Name="AddLocalFolder" Classes="outline" Content="Add a source subfolder" Click="AddFolderClick"/>
+                       PlaceholderText="One source-relative folder or filename per line"
+                       AutomationProperties.Name="Selected relative paths"
+                       AutomationProperties.HelpText="Enter one source-relative folder or filename per line"/>
+              <Button x:Name="AddLocalFolder" Classes="outline" Content="Add a source subfolder" Click="AddFolderClick"
+                      AutomationProperties.Name="Add a source subfolder"/>
               <TextBlock Classes="caption" Text="Enter exact relative names such as Documents/Work. Spaces in names are preserved." TextWrapping="Wrap"/>
             </StackPanel>
             <Border Classes="card" Background="{StaticResource SidebarBrush}" Padding="14">
               <StackPanel Spacing="7">
-                <CheckBox x:Name="ZeroCopies" Content="Zero Local File Copies"/>
+                <CheckBox x:Name="ZeroCopies" Content="Zero Local File Copies"
+                          AutomationProperties.Name="Zero Local File Copies"
+                          AutomationProperties.HelpText="Require direct cloud streaming through bounded RAM without local disk staging"/>
                 <TextBlock Classes="caption" Text="Direct cloud routes stream through bounded memory. Mounted folders may use the provider's disk cache." TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
@@ -58,17 +76,22 @@
             <TextBlock x:Name="ReviewRoute" FontSize="16" TextWrapping="Wrap"/>
             <TextBlock x:Name="ReviewSummary" TextWrapping="Wrap"/>
             <TextBlock x:Name="ReviewIssues" Classes="caption" TextWrapping="Wrap"/>
-            <ListBox x:Name="ReviewEntries" MaxHeight="210" ScrollViewer.HorizontalScrollBarVisibility="Auto" FontSize="12"/>
-            <Button x:Name="ReviewAgain" Classes="outline" Content="Review again" Click="ReviewAgainClick"/>
+            <ListBox x:Name="ReviewEntries" MaxHeight="210" ScrollViewer.HorizontalScrollBarVisibility="Auto" FontSize="12"
+                     AutomationProperties.Name="Reviewed migration entries and issues"/>
+            <Button x:Name="ReviewAgain" Classes="outline" Content="Review again" Click="ReviewAgainClick"
+                    AutomationProperties.Name="Re-run dry-run review"/>
           </StackPanel>
         </StackPanel>
       </ScrollViewer>
     </Border>
     <TextBlock Grid.Row="2" x:Name="ErrorText" Foreground="{StaticResource WarningTextBrush}" TextWrapping="Wrap"/>
     <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
-      <Button Classes="outline" Content="Cancel" Click="CancelClick"/>
-      <Button Grid.Column="2" x:Name="BackButton" Classes="outline" Content="Back" Click="BackClick"/>
-      <Button Grid.Column="3" x:Name="NextButton" Classes="primary" Content="Next" Click="NextClick" MinWidth="130"/>
+      <Button Classes="outline" Content="Cancel" Click="CancelClick" IsCancel="True"
+              AutomationProperties.Name="Cancel wizard"/>
+      <Button Grid.Column="2" x:Name="BackButton" Classes="outline" Content="Back" Click="BackClick"
+              AutomationProperties.Name="Previous wizard step"/>
+      <Button Grid.Column="3" x:Name="NextButton" Classes="primary" Content="Next" Click="NextClick" MinWidth="130"
+              AutomationProperties.Name="Continue wizard"/>
     </Grid>
   </Grid>
 </Window>

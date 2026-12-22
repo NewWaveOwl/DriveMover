@@ -187,8 +187,17 @@ public partial class MigrationDialog : Window
         }
     }
 
-    private void UpdateStartAvailability() => StartButton.IsEnabled = _plan?.CanStart == true &&
-        _planningCancellation is null && (!ApproveReplacementBox.IsVisible || ApproveReplacementBox.IsChecked == true);
+    private void UpdateStartAvailability()
+    {
+        StartButton.IsEnabled = _plan?.CanStart == true &&
+            _planningCancellation is null && (!ApproveReplacementBox.IsVisible || ApproveReplacementBox.IsChecked == true);
+        var tip = _planningCancellation is not null ? "Wait for dry-run plan review to complete."
+            : _plan is null ? "Review a dry-run migration plan before starting."
+            : !_plan.CanStart ? "Resolve blocking plan issues or conflicts before starting."
+            : ApproveReplacementBox.IsVisible && ApproveReplacementBox.IsChecked != true ? "Check replacement approval to confirm replacing listed destination files."
+            : "Submit the reviewed migration plan to the background worker.";
+        ToolTip.SetTip(StartButton, tip);
+    }
 
     private void CancelClick(object? sender, RoutedEventArgs e)
     {
