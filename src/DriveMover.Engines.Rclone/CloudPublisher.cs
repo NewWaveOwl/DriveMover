@@ -81,7 +81,7 @@ public sealed partial class CloudPublisher(IRcloneRunner runner, CloudConnection
                 expectedSourceBinding ??= sourceBinding;
                 ReadSource sourceReader;
                 if (_copy is not null && file.Length is > 0 and <= 8 * 1024 * 1024 &&
-                    CanPublishPath(source.Folder) && (sourceConnection.Provider == "yandex" ||
+                    CanPublishPath(source.Folder) && (sourceConnection.Provider == "yandex" && !_copy.UseYandexPipe ||
                         sourceConnection.Provider == "drive" && file.SourceObjectId is not null))
                     sourceReader = (location, consume, ct) => ReadSmallAsync(location, sourceConnection, sourceAccess, file, consume, ct);
                 else sourceReader = runner.WithSnapshot(sourceAccess.ReadSnapshot(sourceConnection)).ReadFileAsync;

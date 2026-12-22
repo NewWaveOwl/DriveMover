@@ -499,6 +499,35 @@ public sealed class CloudPublicationTests : IDisposable
             Planned("google") with { SourcePath = "rclone://yandex/file.txt" }, 1, _ => { }, () => { }, default));
     }
 
+    [Fact]
+    public async Task YandexLinkForbiddenUsesBoundPipeOncePerFileWithoutRetryingTheLink()
+    {
+        var reader = new SyntheticReader();
+        var uploads = 0;
+        var handler = new Handler(async (request, ct) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/drive/v3/files") return Folder();
+            if (path.EndsWith("/generateIds")) return Json("""{"ids":["one","two"]}""");
+            if (path.EndsWith("/download")) return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            Assert.Equal("/upload/drive/v3/files", path);
+            var parts = Assert.IsType<MultipartContent>(request.Content).ToArray();
+            Assert.Equal(Payload, await parts[1].ReadAsByteArrayAsync(ct));
+            uploads++;
+            return Json("{}");
+        });
+        var copy = Publisher(handler, reader).ForCopy(new("yandex", "yandex", ""));
+        for (var n = 0; n < 2; n++)
+            await copy.PublishAsync(new("google", "drive", "drive"), Planned("google") with
+            {
+                SourcePath = $"rclone://yandex/test{n}",
+                DestinationPath = $"rclone://google/target/test{n}"
+            }, 1, _ => { }, () => Assert.Fail("Unexpected retry"), default);
+        Assert.Single(handler.Requests, path => path.EndsWith("/download"));
+        Assert.Equal(2, reader.ReadCount);
+        Assert.Equal(2, uploads);
+    }
+
     private sealed class GatedSourceStream(byte[] bytes, int chunkSize) : MemoryStream(bytes, writable: false)
     {
         public TaskCompletionSource SecondReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -681,7 +710,7 @@ public sealed class CloudPublicationTests : IDisposable
                 throw new InvalidOperationException("Synthetic publication only reads file content.");
             public async Task ReadFileAsync(RemoteLocation source, Func<Stream, CancellationToken, Task> consume, CancellationToken token)
             {
-                Assert.Equal("source", snapshot.Name);
+                Assert.Contains(snapshot.Name, new[] { "source", "yandex" });
                 Assert.Equal(snapshot.Name, source.Name);
                 owner.ReadCount++;
                 using var stream = owner.OpenStream?.Invoke() ?? new MemoryStream(owner.Bytes, writable: false);

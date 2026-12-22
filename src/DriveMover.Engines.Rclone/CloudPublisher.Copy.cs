@@ -12,6 +12,7 @@ public sealed partial class CloudPublisher
     private sealed class CopyState(CloudConnection source)
     {
         public CloudConnection Source { get; } = source;
+        public volatile bool UseYandexPipe;
         public readonly SemaphoreSlim Credentials = new(1);
         public readonly SemaphoreSlim[] Parents = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1)).ToArray();
         public readonly SemaphoreSlim Ids = new(1);
@@ -98,7 +99,17 @@ public sealed partial class CloudPublisher
             var path = (access.AppFolder ? "app:/" : "disk:/") + location.Folder;
             using var metadata = await SendAsync(HttpMethod.Get,
                 $"{YandexApi}/resources/download?path={Uri.EscapeDataString(path)}", access, null, token);
-            await RequireAsync(metadata, token);
+            try { await RequireAsync(metadata, token); }
+            catch (RcloneException ex) when (metadata.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+                ex.Failure == RcloneFailure.Authentication && _copy is not null)
+            {
+                // Some Yandex accounts allow the bound Rclone reader but reject the REST link.
+                // No content has been consumed or published. Keep the same token and namespace.
+                _copy.UseYandexPipe = true;
+                metadata.Dispose();
+                await runner.WithSnapshot(access.ReadSnapshot(source)).ReadFileAsync(location, consume, token);
+                return;
+            }
             using var document = Parse(await metadata.Content.ReadAsStringAsync(token));
             url = ValidateYandexLink(document.RootElement.GetProperty("href").GetString()).AbsoluteUri;
             authorization = null;

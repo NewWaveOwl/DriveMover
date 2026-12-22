@@ -87,10 +87,13 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
             throw new IOException("Google Drive destination requires write authorization.");
         var sourceRead = await publisher.BindReadAsync(from, expectedSourceBinding, cancellationToken);
         var destinationRead = await publisher.BindReadAsync(to, expectedDestinationBinding, cancellationToken);
+        var listingStart = System.Diagnostics.Stopwatch.GetTimestamp();
         var sourceReader = runner.WithSnapshot(sourceRead.Snapshot);
-        var destinationReader = runner.WithSnapshot(destinationRead.Snapshot);
         var sourceEntries = await ListAsync(sourceReader, source, false, cancellationToken,
             count => inspection?.Invoke(new(MigrationInspectionStage.ListingSource, count)));
+        if (System.Diagnostics.Stopwatch.GetElapsedTime(listingStart) >= TimeSpan.FromMinutes(1))
+            destinationRead = await publisher.BindReadAsync(to, destinationRead.AccountBinding, cancellationToken);
+        var destinationReader = runner.WithSnapshot(destinationRead.Snapshot);
         var destinationEntries = await ListAsync(destinationReader, destination, true, cancellationToken,
             count => inspection?.Invoke(new(MigrationInspectionStage.ListingDestination, count)));
         var filter = request.Filter ?? new();
@@ -311,8 +314,11 @@ public sealed class RcloneTransferEngine(IRcloneRunner runner, CloudConnections 
         {
             var verifiedSource = await publisher.BindReadAsync(sourceConnection, plan.SourceAccountBinding!, cancellationToken);
             var verifiedDestination = await publisher.BindReadAsync(targetConnection, plan.DestinationAccountBinding!, cancellationToken);
+            var listingStart = System.Diagnostics.Stopwatch.GetTimestamp();
             afterSource = await ListAsync(runner.WithSnapshot(verifiedSource.Snapshot), source, false, cancellationToken,
                 count => Report(MigrationPhase.Verifying, 0, inspection: new(MigrationInspectionStage.ListingSource, count, EstimatedTotal: plan.ReviewedSourceEntries)));
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(listingStart) >= TimeSpan.FromMinutes(1))
+                verifiedDestination = await publisher.BindReadAsync(targetConnection, verifiedDestination.AccountBinding, cancellationToken);
             try
             {
                 afterDestination = await ListAsync(runner.WithSnapshot(verifiedDestination.Snapshot), destination, false, cancellationToken,
