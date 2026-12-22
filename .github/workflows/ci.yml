@@ -31,3 +31,14 @@ jobs:
       - run: dotnet restore DriveMover.sln --locked-mode
       - run: dotnet build DriveMover.sln --configuration Release --no-restore
       - run: dotnet test DriveMover.sln --configuration Release --no-build --no-restore
+  macos-build-test:
+    name: macos-build-test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet restore DriveMover.sln --locked-mode
+      - run: dotnet build DriveMover.sln --configuration Release --no-restore
+      - run: dotnet test DriveMover.sln --configuration Release --no-build --no-restore

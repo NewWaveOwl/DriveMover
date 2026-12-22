@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DriveMover
+GenericName=Cloud and Drive Migration Tool
+Comment=Local-first cloud and filesystem migration workspace with verified copies
+Exec=/opt/drivemover/desktop/DriveMover.Desktop %U
+TryExec=/opt/drivemover/desktop/DriveMover.Desktop
+Icon=drivemover
+Terminal=false
+Categories=Utility;FileTools;Archiving;
+Keywords=migration;backup;cloud;copy;rclone;drive;
+StartupNotify=true
+StartupWMClass=DriveMover.Desktop

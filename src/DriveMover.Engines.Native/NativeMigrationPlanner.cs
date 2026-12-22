@@ -23,9 +23,11 @@ internal sealed class NativeMigrationPlanner
         var sourceAttributes = RequireSafeExisting(source);
         if (!Directory.Exists(destination)) throw new DirectoryNotFoundException(destination);
         var sourceIsDirectory = sourceAttributes.HasFlag(FileAttributes.Directory);
-        if (Equal(source, destination) ||
-            (sourceIsDirectory && (IsWithin(destination, source) || IsWithin(source, destination))) ||
-            (!sourceIsDirectory && Equal(source, Path.Combine(destination, Path.GetFileName(source)))))
+        var canonicalSource = CanonicalOverlapPath(source);
+        var canonicalDestination = CanonicalOverlapPath(destination);
+        if (Equal(canonicalSource, canonicalDestination) ||
+            (sourceIsDirectory && (IsWithin(canonicalDestination, canonicalSource) || IsWithin(canonicalSource, canonicalDestination))) ||
+            (!sourceIsDirectory && Equal(canonicalSource, Path.Combine(canonicalDestination, Path.GetFileName(canonicalSource)))))
             throw new IOException("Source and destination must not overlap.");
 
         request = request with { SourcePath = source, DestinationPath = destination };
