@@ -178,13 +178,13 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
     public async Task<RcloneResponse> RunAsync(IReadOnlyList<string> args, CancellationToken token,
         string? input = null, Action<long>? transferred = null)
     {
-        var password = credentials is null || !OperatingSystem.IsWindows() ? null : await credentials.EnsureAsync(this, configPath, token);
+        var password = credentials is null ? null : await credentials.EnsureAsync(this, configPath, token);
         return await RunCoreAsync(args, token, input, transferred, password);
     }
 
     public async Task<RcloneListingResponse<T>> ListAsync<T>(IReadOnlyList<string> args, CancellationToken token, Action<int>? discovered = null)
     {
-        var password = credentials is null || !OperatingSystem.IsWindows() ? null : await credentials.EnsureAsync(this, configPath, token);
+        var password = credentials is null ? null : await credentials.EnsureAsync(this, configPath, token);
         var entries = new List<T>();
         var response = await RunCoreAsync(args, token, password: password, readOutput: async (stream, ct) =>
         {
@@ -269,10 +269,10 @@ public sealed class RcloneProcess(RcloneProvisioner provisioner, string configPa
     }
 
     internal Task ProtectImportedAsync(string path, CancellationToken token) =>
-        credentials is null || !OperatingSystem.IsWindows() ? Task.CompletedTask : credentials.ProtectImportedAsync(WithConfig(path), path, token);
+        credentials is null ? Task.CompletedTask : credentials.ProtectImportedAsync(WithConfig(path), path, token);
 
     internal Task ExportProtectedAsync(string destination, CancellationToken token) =>
-        credentials is null || !OperatingSystem.IsWindows() ? throw new InvalidOperationException("No managed credential store.") :
+        credentials is null ? throw new InvalidOperationException("No managed credential store.") :
         credentials.ExportAsync(this, configPath, destination, token);
 
     private static HttpClient ConfigureRemoteControl(ProcessStartInfo start)

@@ -51,8 +51,16 @@ public sealed record AgentClientLaunch(string Command, IReadOnlyList<string> Pre
     {
         var executable = OperatingSystem.IsWindows() ? "DriveMover.Cli.exe" : "DriveMover.Cli";
         var bin = new DirectoryInfo(AppContext.BaseDirectory);
-        var installed = Path.Combine(bin.Parent?.FullName ?? bin.FullName, "cli", executable);
-        if (File.Exists(installed)) return new(installed, []);
+        var parent = bin.Parent?.FullName ?? bin.FullName;
+        foreach (var candidate in new[]
+        {
+            Path.Combine(parent, "cli", executable),
+            Path.Combine(parent, "Helpers", "cli", executable),
+            Path.Combine(bin.FullName, executable)
+        })
+        {
+            if (File.Exists(candidate)) return new(candidate, []);
+        }
         for (var directory = bin; directory is not null; directory = directory.Parent)
         {
             if (!File.Exists(Path.Combine(directory.FullName, "DriveMover.sln"))) continue;

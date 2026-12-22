@@ -22,7 +22,7 @@ public sealed class AppRuntime
         Provisioner = new(Root);
         OwnedProcesses = new(Path.Combine(Root, "worker-processes"), Provisioner.ExecutablePath);
         var runner = new RcloneProcess(Provisioner, config, workerProcess ? OwnedProcesses : null,
-            OperatingSystem.IsWindows() ? new RcloneCredentialStore(Root) : null);
+            new RcloneCredentialStore(Root));
         Connections = new(runner, config);
         _publisher = new CloudPublisher(runner, Connections, folderCachePath: () =>
         {

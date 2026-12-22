@@ -51,10 +51,31 @@ internal static class NativePathSafety
         return attributes;
     }
 
+    public static bool IsMacSystemRootAlias(string path)
+    {
+        if (!OperatingSystem.IsMacOS() || path is not ("/var" or "/tmp" or "/etc")) return false;
+        var target = "/private" + path;
+        return TryAttributes(target) is { } targetAttributes && !IsUnsupported(targetAttributes) &&
+               TryAttributes("/private") is { } privateAttributes && !IsUnsupported(privateAttributes);
+    }
+
+    public static string CanonicalOverlapPath(string normalizedPath)
+    {
+        if (!OperatingSystem.IsMacOS()) return normalizedPath;
+        foreach (var alias in new[] { "/var", "/tmp", "/etc" })
+        {
+            if (string.Equals(normalizedPath, alias, StringComparison.Ordinal) ||
+                normalizedPath.StartsWith(alias + "/", StringComparison.Ordinal))
+                return "/private" + normalizedPath;
+        }
+        return normalizedPath;
+    }
+
     public static void CheckAncestors(string path)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
         {
+            if (IsMacSystemRootAlias(current)) continue;
             var attributes = TryAttributes(current);
             if (attributes.HasValue && IsUnsupported(attributes.Value))
                 throw new NotSupportedException($"Filesystem path uses an unsupported link or cloud placeholder: {current}");

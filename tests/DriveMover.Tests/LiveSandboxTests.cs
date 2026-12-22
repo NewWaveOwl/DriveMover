@@ -53,7 +53,7 @@ public sealed class LiveSandboxTests
             // Fixture operations are confined to an isolated, imported config. They cannot refresh
             // or modify the original migration configuration.
             fixtureRunner = new RcloneProcess(runtime.Provisioner, Path.Combine(runtime.Root, "rclone.conf"),
-                credentials: OperatingSystem.IsWindows() ? new RcloneCredentialStore(runtime.Root) : null);
+                credentials: new RcloneCredentialStore(runtime.Root));
             foreach (var remote in new[] { google, yandex })
             {
                 var sandbox = new RemoteLocation(remote, prefix);

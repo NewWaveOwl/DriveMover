@@ -83,14 +83,27 @@ public static class AgentPermissions
     {
         for (string? current = Normalize(path); current is not null; current = Path.GetDirectoryName(current))
         {
+            if (IsMacSystemRootAlias(current)) continue;
             FileAttributes attributes;
             try { attributes = File.GetAttributes(current); }
             catch (FileNotFoundException) { continue; }
             catch (DirectoryNotFoundException) { continue; }
-            var flags = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Device;
-            if (OperatingSystem.IsWindows()) flags |= (FileAttributes)0x00440000;
-            if ((attributes & flags) != 0)
+            if (HasUnsupportedFlags(attributes))
                 throw new AgentAccessException("scope_denied", "Agent filesystem scopes cannot traverse links, devices or offline placeholders.");
         }
+    }
+
+    private static bool HasUnsupportedFlags(FileAttributes attributes)
+    {
+        var flags = FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Device;
+        if (OperatingSystem.IsWindows()) flags |= (FileAttributes)0x00440000;
+        return (attributes & flags) != 0;
+    }
+
+    private static bool IsMacSystemRootAlias(string path)
+    {
+        if (!OperatingSystem.IsMacOS() || path is not ("/var" or "/tmp" or "/etc")) return false;
+        try { return !HasUnsupportedFlags(File.GetAttributes("/private" + path)) && !HasUnsupportedFlags(File.GetAttributes("/private")); }
+        catch (IOException) { return false; }
     }
 }

@@ -1,4 +1,4 @@
-name: Windows packages and release
+name: Packages and release
 
 on:
   pull_request:
@@ -51,10 +51,117 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  package-linux:
+    name: Package Linux (${{ matrix.runtime }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [linux-x64, linux-arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.400'
+      - name: Determine version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="0.0.0"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "Use a vMAJOR.MINOR.PATCH release tag." >&2
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}"
+          fi
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+      - run: dotnet restore DriveMover.sln --locked-mode
+      - run: dotnet build DriveMover.sln --configuration Release --no-restore
+      - if: matrix.runtime == 'linux-x64'
+        run: dotnet test DriveMover.sln --configuration Release --no-build --no-restore
+      - name: Build portable and Debian artifacts
+        shell: bash
+        env:
+          TARGET_RUNTIME: ${{ matrix.runtime }}
+        run: bash ./scripts/Build-LinuxRelease.sh --version "$RELEASE_VERSION" --runtime "$TARGET_RUNTIME" --output artifacts/package
+      - name: Smoke test Linux package
+        shell: bash
+        env:
+          TARGET_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_RUNTIME" == "linux-x64" ]]; then
+            bash ./scripts/Test-LinuxRelease.sh --release-dir artifacts/package/dist --require-install
+          else
+            bash ./scripts/Test-LinuxRelease.sh --release-dir artifacts/package/dist --structure-only
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DriveMover-${{ matrix.runtime }}
+          path: artifacts/package/dist/*
+          if-no-files-found: error
+          retention-days: 5
+
+  package-macos:
+    name: Package macOS (${{ matrix.runtime }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [osx-x64, osx-arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.400'
+      - name: Determine version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="0.0.0"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "Use a vMAJOR.MINOR.PATCH release tag." >&2
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}"
+          fi
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+      - run: dotnet restore DriveMover.sln --locked-mode
+      - run: dotnet build DriveMover.sln --configuration Release --no-restore
+      - if: matrix.runtime == 'osx-arm64'
+        run: dotnet test DriveMover.sln --configuration Release --no-build --no-restore
+      - name: Build macOS app bundle and DMG
+        shell: bash
+        env:
+          TARGET_RUNTIME: ${{ matrix.runtime }}
+        run: bash ./scripts/Build-MacRelease.sh --version "$RELEASE_VERSION" --runtime "$TARGET_RUNTIME" --output artifacts/package
+      - name: Smoke test macOS package
+        shell: bash
+        env:
+          TARGET_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"
+          if [[ ( "$host_arch" == "arm64" && "$TARGET_RUNTIME" == "osx-arm64" ) || ( "$host_arch" == "x86_64" && "$TARGET_RUNTIME" == "osx-x64" ) ]]; then
+            bash ./scripts/Test-MacRelease.sh --release-dir artifacts/package/dist --require-exec
+          else
+            bash ./scripts/Test-MacRelease.sh --release-dir artifacts/package/dist
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DriveMover-${{ matrix.runtime }}
+          path: artifacts/package/dist/*
+          if-no-files-found: error
+          retention-days: 5
+
   release:
     name: Attest and prepare release draft
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: package
+    needs: [package, package-linux, package-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

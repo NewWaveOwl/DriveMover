@@ -82,11 +82,19 @@ public sealed class LocalFileBrowser
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
+        {
+            if (IsMacSystemRootAlias(current)) continue;
             if (Unsupported(File.GetAttributes(current)))
                 throw new NotSupportedException("Links, junctions and offline cloud placeholders cannot be browsed by the native engine.");
+        }
         if (!Directory.Exists(path)) throw new DirectoryNotFoundException(path);
         return path;
     }
+
+    private static bool IsMacSystemRootAlias(string path) =>
+        OperatingSystem.IsMacOS() && path is "/var" or "/tmp" or "/etc" &&
+        Directory.Exists("/private" + path) && !Unsupported(File.GetAttributes("/private" + path)) &&
+        !Unsupported(File.GetAttributes("/private"));
 
     private static bool Unsupported(FileAttributes attributes)
     {
